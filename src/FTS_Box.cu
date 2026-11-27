@@ -7,6 +7,8 @@
 
 #include "fts_molecule.h"
 #include "fts_molecule_linear.h"
+#include "fts_moleculeHParticle.h"
+#include <algorithm>
 #include <string_view>
 #include "fts_species.h"
 #include "fts_potential.h"
@@ -21,6 +23,51 @@ FTS_Molec* FTS_MolecFactory(std::istringstream&, FTS_Box*);
 FTS_Potential* FTS_PotentialFactory(std::istringstream&, FTS_Box*);
 
 void FTS_Box::calcMoleculeDensities() {
+    staticParticle = nullptr;
+    staticSpecies = -1;
+    calculateDensities(nullptr);
+}
+
+void FTS_Box::rebuildRaceDensities(bool rebuildPotentials) {
+    const char* reuse = std::getenv("SCFT_MATILDA_DENSITY_STATIC_PARTICLE");
+    const ParticleMolec* particle = nullptr;
+    int species = -1;
+    if (reuse && std::string_view(reuse) == "1" && fieldAssembly >= 2) {
+        std::vector<const LinearMolec*> polymers;
+        for (const auto* molecule : Molecs) {
+            if (const auto* linear = dynamic_cast<const LinearMolec*>(molecule)) {
+                polymers.push_back(linear);
+            } else if (const auto* candidate = dynamic_cast<const ParticleMolec*>(molecule);
+                       candidate && !particle && candidate->intSpecies.size() == 1) {
+                particle = candidate;
+            } else {
+                particle = nullptr;
+                break;
+            }
+        }
+        if (particle) {
+            const int index = particle->intSpecies[0];
+            const bool mobile = std::any_of(polymers.begin(), polymers.end(), [index](const auto* linear) {
+                return std::find(linear->intSpecies.begin(), linear->intSpecies.end(), index)
+                    != linear->intSpecies.end();
+            });
+            if (!mobile) species = index;
+            else particle = nullptr;
+        }
+    }
+    // A registered particle has no in-place geometry update. A change of
+    // molecule, ownership or entry point starts with the ordinary rebuild.
+    const bool keep = particle && particle == staticParticle && species == staticSpecies;
+    for (size_t i = 0; i < Species.size(); ++i) {
+        if (!keep || int(i) != species) Species[i].zeroDensity();
+        if (rebuildPotentials) Species[i].buildPotentialField();
+    }
+    calculateDensities(keep ? particle : nullptr);
+    staticParticle = particle;
+    staticSpecies = species;
+}
+
+void FTS_Box::calculateDensities(const FTS_Molec* skip) {
     ScftProfileRange range("density evaluation");
     ++densityEvaluations;
     const auto enabled = [](const char* name) {
@@ -30,6 +77,7 @@ void FTS_Box::calcMoleculeDensities() {
     const bool batch = enabled("SCFT_MATILDA_BOND_BATCH");
     const bool streams = enabled("SCFT_MATILDA_BOND_STREAMS");
     for (size_t i = 0; i < Molecs.size(); ++i) {
+        if (Molecs[i] == skip) continue;
         const auto start = time(0);
         bool paired = false;
         if ((batch || streams) && i + 1 < Molecs.size()) {

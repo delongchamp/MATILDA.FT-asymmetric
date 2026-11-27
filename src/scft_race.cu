@@ -282,11 +282,7 @@ void targetInput(FTS_Box& box, const char* input) {
     for (size_t i = 0; i < fields.size(); ++i) {
         readFrozenField(Path(input) / (std::string(auxiliaryNames[i]) + ".raw"), *fields[i], true);
     }
-    for (auto& species : box.Species) {
-        species.zeroDensity();
-        species.buildPotentialField();
-    }
-    box.calcMoleculeDensities();
+    box.rebuildRaceDensities(true);
     scftRaceStage("transferred_density", 0, box.densityEvaluations);
 }
 
@@ -312,8 +308,7 @@ void runFixed(FTS_Box& box, const BinaryModel& model, const Path& out) {
     if (repeats > 300) throw std::runtime_error("Use at most 300 timed density evaluations");
     const auto evaluate = [&] {
         ScftProfileRange range("frozen density");
-        for (auto& species : box.Species) species.zeroDensity();
-        box.calcMoleculeDensities();
+        box.rebuildRaceDensities(false);
     };
     evaluate();
     if (repeats) {
@@ -574,8 +569,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                 box.fullPrecisionBonds = true;
                 polishUpdate = updates;
                 passing = 0;
-                for (auto& species : box.Species) species.zeroDensity();
-                box.calcMoleculeDensities();
+                box.rebuildRaceDensities(false);
                 scftRaceStage("fp64_density_done", updates, box.densityEvaluations);
                 if (mixer) mixer->resetFromCurrentState();
                 sums = thrust::transform_reduce(thrust::device, first, first + box.M, perNode, Sums{}, AddSums{});

@@ -766,11 +766,7 @@ struct AndersonMixer {
             applyScaledPlain<<<blocks(), mixThreads>>>(fields(), box.M,
                 thrust::raw_pointer_cast(x.data() + offset), thrust::raw_pointer_cast(r.data() + offset), gain);
         }
-        for (auto& species : box.Species) {
-            species.zeroDensity();
-            species.buildPotentialField();
-        }
-        box.calcMoleculeDensities();
+        box.rebuildRaceDensities(true);
         capture(next);
     }
 

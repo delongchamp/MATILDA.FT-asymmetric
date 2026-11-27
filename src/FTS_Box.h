@@ -18,6 +18,11 @@ struct StreamBondPlan;
 class FTS_Box : public Box {
     protected:
         std::string ftsStyle;              // "scft" or "cl", maybe also "hpf" in future?
+    private:
+        const FTS_Molec* staticParticle = nullptr;
+        int staticSpecies = -1;
+        void calculateDensities(const FTS_Molec* skip);
+
     public:
         ~FTS_Box();
         FTS_Box(std::istringstream&);
@@ -57,6 +62,7 @@ class FTS_Box : public Box {
         void readInput(std::ifstream&);
         void doTimeStep(int);
         void calcMoleculeDensities();
+        void rebuildRaceDensities(bool rebuildPotentials);
         void finishInitialization();
         void writeSpeciesDensityFields();
         void writeData(int) override;

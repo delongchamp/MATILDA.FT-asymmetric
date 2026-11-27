@@ -50,11 +50,7 @@ double mixDot(const Complex* a, const Complex* b, int sites) {
 }
 
 void rebuildDensity(AndersonMixer& mixer) {
-    for (auto& species : mixer.box.Species) {
-        species.zeroDensity();
-        species.buildPotentialField();
-    }
-    mixer.box.calcMoleculeDensities();
+    mixer.box.rebuildRaceDensities(true);
     mixer.pressure.computeForce();
     mixer.flory.computeForce();
 }
