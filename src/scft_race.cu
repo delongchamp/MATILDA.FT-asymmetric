@@ -14,6 +14,7 @@
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform_reduce.h>
 #include <thrust/reduce.h>
+#include <thrust/copy.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <cub/device/device_reduce.cuh>
 
@@ -315,7 +316,15 @@ void runFixed(FTS_Box& box, const BinaryModel& model, const Path& out) {
         ScftProfileWindow timing(1, repeats);
         const auto wall = Clock::now();
         auto q = openOutput(out / "fixed-partitions.csv");
-        q << "iteration,PS_Q_real,PS_Q_imag,PMMA_Q_real,PMMA_Q_imag\n";
+        q << "iteration";
+        int chain = 0;
+        for (const auto* molecule : box.Molecs) {
+            if (molecule->molec_type != "HParticle") {
+                ++chain;
+                q << ",Q" << chain << "_real,Q" << chain << "_imag";
+            }
+        }
+        q << '\n';
         for (int i = 1; i <= repeats; ++i) {
             timing.begin(i);
             evaluate();
@@ -340,6 +349,29 @@ void runFixed(FTS_Box& box, const BinaryModel& model, const Path& out) {
     writeNpy(out / "phi_ps.npy", box, a.d_density, scale);
     writeNpy(out / "phi_pmma.npy", box, b.d_density, scale);
     writePartitions(out / "fixed.json", box);
+    if (std::getenv("SCFT_MATILDA_FIXED_CONTOUR_EXPORT")) {
+        if (box.M > 32 * 32 * 32) throw std::runtime_error("Use the small contour export on at most 32³ sites");
+        static_assert(sizeof(Complex) == 2 * sizeof(double));
+        thrust::host_vector<Complex> level(box.M);
+        const auto store = [](std::ofstream& file, const thrust::host_vector<Complex>& data) {
+            file.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(Complex));
+        };
+        for (size_t i = 0; i < box.Molecs.size(); ++i) {
+            const auto* chain = dynamic_cast<const LinearMolec*>(box.Molecs[i]);
+            if (!chain) continue;
+            const std::string prefix = "molecule-" + std::to_string(i);
+            for (bool reverse : {false, true}) {
+                auto file = openOutput(out / (prefix + (reverse ? "-reverse.raw" : "-forward.raw")));
+                for (int site = 0; site < chain->Ntot; ++site) {
+                    thrust::copy_n(chain->contourLevel(site, reverse), box.M, level.begin());
+                    store(file, level);
+                }
+            }
+            auto density = openOutput(out / (prefix + "-density.raw"));
+            const thrust::host_vector<Complex> blocks = chain->d_density;
+            store(density, blocks);
+        }
+    }
 }
 
 void runMask(FTS_Box& box, const Path& out) {
