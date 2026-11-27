@@ -9,6 +9,7 @@
 #include <thrust/complex.h>
 #include <thrust/copy.h>
 #include <thrust/execution_policy.h>
+#include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <chrono>
 #include <cstdlib>
@@ -161,10 +162,19 @@ __global__ void seedFloatBatch(const Complex* first, const Complex* second,
     frontier[count + i] = make_cuFloatComplex(static_cast<float>(second[i].real()), static_cast<float>(second[i].imag()));
 }
 
-__global__ void scaleFloatBatch(const Complex* foldedSymbol, cufftComplex* spectrum, int count) {
+__global__ void scaleRealBatch(const double* symbol, Complex* spectrum, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
-    const float folded = static_cast<float>(foldedSymbol[i].real());
+    const Complex folded(symbol[i], 0.0);
+    spectrum[i] = folded * spectrum[i];
+    spectrum[count + i] = folded * spectrum[count + i];
+}
+
+__global__ void scaleFloatBatch(const Complex* foldedSymbol, const float* realSymbol,
+                                cufftComplex* spectrum, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float folded = realSymbol ? realSymbol[i] : static_cast<float>(foldedSymbol[i].real());
     spectrum[i].x *= folded;
     spectrum[i].y *= folded;
     spectrum[count + i].x *= folded;
@@ -189,16 +199,43 @@ struct BatchedBondExecution {
     StreamBondPlan plan;
     thrust::device_vector<Complex> frontier, spectrum;
     thrust::device_vector<cufftComplex> floatFrontier, floatSpectrum;
-    const bool mixed;
+    thrust::device_vector<double> realSymbol;
+    thrust::device_vector<float> floatSymbol;
+    const bool mixed, inPlace, real;
+    int eagerSweeps = 0, graphReplays = 0;
     bool warmed = false;
     bool captureFailed = false;
     cudaGraphExec_t graph = nullptr;
     std::vector<const Complex*> capturedInputs, inputs;
-    BatchedBondExecution(FTS_Box& box, bool mixed_)
+    BatchedBondExecution(FTS_Box& box, bool mixed_, const thrust::device_vector<Complex>& symbol)
         : plan(box, 2, mixed_ ? CUFFT_C2C : CUFFT_Z2Z),
-          frontier(mixed_ ? 0 : size_t(2) * box.M), spectrum(frontier.size()),
-          floatFrontier(mixed_ ? size_t(2) * box.M : 0), floatSpectrum(floatFrontier.size()), mixed(mixed_) {}
+          mixed(mixed_), inPlace(optionEnabled("SCFT_MATILDA_BOND_INPLACE")),
+          real(optionEnabled("SCFT_MATILDA_BOND_REAL_SYMBOL")) {
+        if (mixed) {
+            floatFrontier.resize(size_t(2) * box.M);
+            if (!inPlace) floatSpectrum.resize(floatFrontier.size());
+            if (real) {
+                floatSymbol.resize(box.M);
+                thrust::transform(symbol.begin(), symbol.end(), floatSymbol.begin(),
+                    [] __host__ __device__ (Complex value) { return static_cast<float>(value.real()); });
+            }
+        } else {
+            frontier.resize(size_t(2) * box.M);
+            if (!inPlace) spectrum.resize(frontier.size());
+            if (real) {
+                realSymbol.resize(box.M);
+                thrust::transform(symbol.begin(), symbol.end(), realSymbol.begin(),
+                    [] __host__ __device__ (Complex value) { return value.real(); });
+            }
+        }
+    }
+    size_t frontierBytes() const {
+        return sizeof(Complex) * (frontier.size() + spectrum.size()) +
+               sizeof(cufftComplex) * (floatFrontier.size() + floatSpectrum.size());
+    }
     ~BatchedBondExecution() {
+        std::cout << "Batch-two " << (mixed ? "C2C" : "Z2Z") << " counters: eager " << eagerSweeps
+                  << ", replays " << graphReplays << ", capture failed " << captureFailed << std::endl;
         if (graph) cudaGraphExecDestroy(graph);
     }
 };
@@ -230,7 +267,7 @@ LinearMolec::LinearMolec(std::istringstream& iss, FTS_Box* p_box)
     // Resize density arrays for multiblocks
     density.resize(numBlocks*mybox->M);
     d_density.resize(numBlocks*mybox->M);
-    d_cDensity.resize(numBlocks*mybox->M);
+
 
     for ( int j=0 ; j<numBlocks; j++ ) {
         iss >> N[j];
@@ -326,6 +363,9 @@ LinearMolec::LinearMolec(std::istringstream& iss, FTS_Box* p_box)
     if (!directBond) qf.resize(mybox->M);
     expW.resize(mybox->M);
     fuseDensity = !doSmear && optionEnabled("SCFT_MATILDA_FUSE_DENSITY");
+    directDensity = fuseDensity && optionEnabled("SCFT_MATILDA_DENSITY_DIRECT");
+    if (directDensity) thrust::device_vector<Complex>{}.swap(d_cDensity);
+    else d_cDensity.resize(numBlocks * mybox->M);
     const char* streamMode = std::getenv("SCFT_MATILDA_BOND_GRAPH");
     const int dimensions = mybox->returnDimension();
     if (!doSmear && directBond && foldBondScale && Ntot > 0 && streamMode
@@ -498,9 +538,11 @@ void LinearMolec::enqueueBatchedSweeps(LinearMolec& other) {
     constexpr int threads = 256;
     const int grid = (count + threads - 1) / threads;
     auto* frontier = thrust::raw_pointer_cast(batchedBond->frontier.data());
-    auto* spectrum = thrust::raw_pointer_cast(batchedBond->spectrum.data());
+    auto* spectrum = bond.inPlace ? frontier : thrust::raw_pointer_cast(bond.spectrum.data());
     auto* floatFrontier = thrust::raw_pointer_cast(bond.floatFrontier.data());
-    auto* floatSpectrum = thrust::raw_pointer_cast(bond.floatSpectrum.data());
+    auto* floatSpectrum = bond.inPlace ? floatFrontier : thrust::raw_pointer_cast(bond.floatSpectrum.data());
+    const auto* realSymbol = bond.real ? thrust::raw_pointer_cast(bond.realSymbol.data()) : nullptr;
+    const auto* floatSymbol = bond.real ? thrust::raw_pointer_cast(bond.floatSymbol.data()) : nullptr;
     auto* firstWeight = thrust::raw_pointer_cast(expW.data());
     auto* secondWeight = thrust::raw_pointer_cast(other.expW.data());
     const auto* symbol = thrust::raw_pointer_cast(d_bond_fft.data());
@@ -532,7 +574,7 @@ void LinearMolec::enqueueBatchedSweeps(LinearMolec& other) {
                     continue;
                 }
                 plan.enqueueC2C(floatFrontier, floatSpectrum, CUFFT_FORWARD);
-                scaleFloatBatch<<<grid, threads, 0, stream>>>(symbol, floatSpectrum, count);
+                scaleFloatBatch<<<grid, threads, 0, stream>>>(symbol, floatSymbol, floatSpectrum, count);
                 plan.enqueueC2C(floatSpectrum, floatFrontier, CUFFT_INVERSE);
                 finishFloatBatch<<<grid, threads, 0, stream>>>(firstWeight, secondWeight, floatFrontier,
                     firstTape + site * count, secondTape + site * count, count);
@@ -544,7 +586,8 @@ void LinearMolec::enqueueBatchedSweeps(LinearMolec& other) {
                 continue;
             }
             plan.enqueueZ2Z(frontier, spectrum, CUFFT_FORWARD);
-            scaleBatch<<<grid, threads, 0, stream>>>(symbol, spectrum, count);
+            if (realSymbol) scaleRealBatch<<<grid, threads, 0, stream>>>(realSymbol, spectrum, count);
+            else scaleBatch<<<grid, threads, 0, stream>>>(symbol, spectrum, count);
             plan.enqueueZ2Z(spectrum, frontier, CUFFT_INVERSE);
             finishBatch<<<grid, threads, 0, stream>>>(firstWeight, secondWeight, frontier,
                 firstTape + site * count, secondTape + site * count, count);
@@ -583,11 +626,12 @@ bool LinearMolec::calcPairedDensity(LinearMolec& other, bool batch, bool streams
         if (!batchedBond) {
             scftRaceStage("batch_allocate", 0, mybox->densityEvaluations,
                           4 * std::size_t(mybox->M) * (mixed ? sizeof(cufftComplex) : sizeof(Complex)));
-            batchedBond = std::make_unique<BatchedBondExecution>(*mybox, mixed);
+            batchedBond = std::make_unique<BatchedBondExecution>(*mybox, mixed, d_bond_fft);
             scftRaceStage("batch_ready", 0, mybox->densityEvaluations);
             std::cout << (mixed ? "C2C FP32" : "Z2Z FP64") << " batch-two bond plan, "
-                      << 2 * size_t(mybox->M) * (mixed ? sizeof(cufftComplex) : sizeof(Complex)) * 2
-                      << " frontier and spectrum bytes" << std::endl;
+                      << batchedBond->frontierBytes() << " frontier and spectrum bytes, "
+                      << (batchedBond->inPlace ? "in-place" : "out-of-place")
+                      << (batchedBond->real ? ", cached real symbol" : "") << std::endl;
         }
         const auto& plan = batchedBond->plan;
         requireCuda(cudaEventRecord(plan.ready, nullptr));
@@ -632,8 +676,14 @@ bool LinearMolec::calcPairedDensity(LinearMolec& other, bool batch, bool streams
                 }
             }
         }
-        if (bond.graph) requireCuda(cudaGraphLaunch(bond.graph, plan.stream));
-        else enqueueBatchedSweeps(other);
+        if (bond.graph) {
+            ScftProfileRange range("batch-two graph launch");
+            requireCuda(cudaGraphLaunch(bond.graph, plan.stream));
+            ++bond.graphReplays;
+        } else {
+            enqueueBatchedSweeps(other);
+            ++bond.eagerSweeps;
+        }
         bond.warmed = true;
         requireCuda(cudaEventRecord(plan.complete, plan.stream));
         requireCuda(cudaStreamWaitEvent(nullptr, plan.complete));
@@ -785,6 +835,18 @@ struct ContourDensity {
         return density * (factor * exp(field[voxel]));
     }
 };
+
+struct AccumulateContourDensity {
+    ContourDensity contract;
+    Complex* block;
+    Complex* species;
+
+    __host__ __device__ void operator()(int i) const {
+        const Complex value = contract(i);
+        block[i] = value;
+        species[i] = value + species[i];
+    }
+};
 }
 
 void LinearMolec::calcDensity() {
@@ -812,11 +874,18 @@ void LinearMolec::contractDensity() {
     for ( int b=0 ; b<numBlocks; b++ ) {
         if (fuseDensity) {
             const auto voxel = thrust::make_counting_iterator(0);
-            const auto& field = mybox->Species[intSpecies[b]].d_w;
-            thrust::transform(thrust::device, voxel, voxel + M, d_cDensity.begin() + b * M,
-                ContourDensity{thrust::raw_pointer_cast(d_q.data() + ind * M),
-                               thrust::raw_pointer_cast(reverse + (Ntot - 1 - ind) * M),
-                               thrust::raw_pointer_cast(field.data()), factor, N[b], M});
+            auto& species = mybox->Species[intSpecies[b]];
+            const ContourDensity contract{
+                thrust::raw_pointer_cast(d_q.data() + ind * M),
+                thrust::raw_pointer_cast(reverse + (Ntot - 1 - ind) * M),
+                thrust::raw_pointer_cast(species.d_w.data()), factor, N[b], M};
+            if (directDensity) {
+                thrust::for_each(thrust::device, voxel, voxel + M, AccumulateContourDensity{
+                    contract, thrust::raw_pointer_cast(d_density.data() + b * M),
+                    thrust::raw_pointer_cast(species.d_density.data())});
+            } else {
+                thrust::transform(thrust::device, voxel, voxel + M, d_cDensity.begin() + b * M, contract);
+            }
             ind += N[b];
             continue;
         }
@@ -861,7 +930,7 @@ void LinearMolec::contractDensity() {
     }
 
     // Not using smearing
-    else {
+    else if (!directDensity) {
         d_density = d_cDensity;
     }
     
@@ -877,6 +946,7 @@ void LinearMolec::contractDensity() {
             //             thrust::plus<thrust::complex<double>>()) * mybox->gvol / mybox->V;
     }
 
+    if (directDensity) return;
     // Finally, accumulate density onto the relevant species field
     for ( int b=0 ; b<numBlocks ; b++ ) {
         int is = intSpecies[b];

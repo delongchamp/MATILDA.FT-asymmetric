@@ -23,6 +23,7 @@ class LinearMolec : public FTS_Molec {
         bool isSymmetric = true;
         bool shareReverse = false;
         bool fuseDensity = false;
+        bool directDensity = false;
         thrust::device_vector<thrust::complex<double>> d_qdag;
 
         std::unique_ptr<StreamBondExecution> streamBond;
