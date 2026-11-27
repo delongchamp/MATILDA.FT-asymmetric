@@ -16,6 +16,7 @@
 #include <string_view>
 #include "FTS_Box.h"
 #include "scft_race.h"
+#include "scft_profile.h"
 #include "fts_species.h"
 void die(const char*);
 
@@ -98,11 +99,13 @@ struct StreamBondPlan {
     }
 
     void enqueueZ2Z(Complex* input, Complex* output, int direction) const {
+        ScftProfileRange range(direction == CUFFT_FORWARD ? "Z2Z forward" : "Z2Z inverse");
         requireFft(cufftExecZ2Z(fft, reinterpret_cast<cufftDoubleComplex*>(input),
             reinterpret_cast<cufftDoubleComplex*>(output), direction));
     }
 
     void enqueueC2C(cufftComplex* input, cufftComplex* output, int direction) const {
+        ScftProfileRange range(direction == CUFFT_FORWARD ? "C2C forward" : "C2C inverse");
         requireFft(cufftExecC2C(fft, input, output, direction));
     }
 };
@@ -487,6 +490,7 @@ void LinearMolec::joinStreamPropagators() {
 }
 
 void LinearMolec::enqueueBatchedSweeps(LinearMolec& other) {
+    ScftProfileRange range("batch-two contour sweep");
     auto& bond = *batchedBond;
     const auto& plan = bond.plan;
     const auto stream = plan.stream;
@@ -791,6 +795,7 @@ void LinearMolec::calcDensity() {
 }
 
 void LinearMolec::contractDensity() {
+    ScftProfileRange range("contour contraction and species density");
     int M = mybox->M;
     thrust::complex<double> factor;
     if ( nmolecs > 0.0 ) {

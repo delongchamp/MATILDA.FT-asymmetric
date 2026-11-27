@@ -359,6 +359,7 @@ struct AndersonMixer {
 
     void preconditionAcceptedPressure(int slot) {
         if (!pressureFilterActive()) return;
+        ScftProfileRange range("pressure filter");
         ++pressureFilterExecutions;
         // The current residual is raw through the growth test. Only accepted
         // states enter the preconditioned fit and update.
@@ -386,6 +387,7 @@ struct AndersonMixer {
     }
 
     void capture(int slot) {
+        ScftProfileRange range("force and history capture");
         pressure.computeForce();
         flory.computeForce();
         const size_t offset = size_t(slot) * 3 * box.M;
@@ -423,6 +425,7 @@ struct AndersonMixer {
     }
 
     void coefficientGram(MixWindow window, GramMatrix& result) {
+        ScftProfileRange range("Anderson Gram and host transfer");
         if (!cacheGram) {
             gram(window, result.data());
             return;
@@ -464,6 +467,7 @@ struct AndersonMixer {
     }
 
     double residualNorm(int slot, const Complex* values = nullptr) {
+        ScftProfileRange range("Anderson norm");
         double square = 0.0;
         const bool scratchState = values != nullptr;
         if (!values) values = thrust::raw_pointer_cast(r.data());
@@ -488,6 +492,7 @@ struct AndersonMixer {
     }
 
     bool solveCoefficients(MixWindow& window, const GramMatrix& gramMatrix, bool native) {
+        ScftProfileRange range("Anderson solve");
         const int n = window.history;
         const int width = n + 1;
         double lower[maxMixHistory][maxMixHistory]{};
@@ -611,6 +616,7 @@ struct AndersonMixer {
     }
 
     void evaluate(MixWindow window, int next, double gain = 1.0) {
+        ScftProfileRange range("mix candidate and density");
         if (gain == 1.0) {
             regionalApplied = evaluateRegional(window);
             if (!regionalApplied) applyMix<<<blocks(), mixThreads>>>(fields(), box.M,

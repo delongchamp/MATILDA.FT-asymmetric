@@ -3,6 +3,7 @@
 
 
 #include "FTS_Box.h"
+#include "scft_profile.h"
 
 #include "fts_molecule.h"
 #include "fts_molecule_linear.h"
@@ -20,6 +21,7 @@ FTS_Molec* FTS_MolecFactory(std::istringstream&, FTS_Box*);
 FTS_Potential* FTS_PotentialFactory(std::istringstream&, FTS_Box*);
 
 void FTS_Box::calcMoleculeDensities() {
+    ScftProfileRange range("density evaluation");
     ++densityEvaluations;
     const auto enabled = [](const char* name) {
         const char* value = std::getenv(name);

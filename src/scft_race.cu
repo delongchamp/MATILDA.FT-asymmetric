@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <array>
+#include "scft_profile.h"
+#include <cuda_profiler_api.h>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -292,6 +294,8 @@ void writeTier2Clock(const Path& out) {
     clock << std::chrono::duration<double>(processStart.time_since_epoch()).count() << '\n';
 }
 
+#include "scft_profile_window.cuh"
+
 void runFixed(FTS_Box& box, const BinaryModel& model, const Path& out) {
     const char* input = std::getenv("SCFT_MATILDA_FIXED_DIR");
     if (input == nullptr) throw std::runtime_error("Set SCFT_MATILDA_FIXED_DIR");
@@ -302,8 +306,38 @@ void runFixed(FTS_Box& box, const BinaryModel& model, const Path& out) {
     const bool complexFields = complex && std::string_view(complex) == "1";
     readFrozenField(root / "w_ps.raw", a.d_w, complexFields);
     readFrozenField(root / "w_pmma.raw", b.d_w, complexFields);
-    for (auto& species : box.Species) species.zeroDensity();
-    box.calcMoleculeDensities();
+    const int repeats = observeInteger("SCFT_MATILDA_FIXED_REPEATS");
+    if (repeats > 300) throw std::runtime_error("Use at most 300 timed density evaluations");
+    const auto evaluate = [&] {
+        ScftProfileRange range("frozen density");
+        for (auto& species : box.Species) species.zeroDensity();
+        box.calcMoleculeDensities();
+    };
+    evaluate();
+    if (repeats) {
+        ScftProfileWindow timing(1, repeats);
+        const auto wall = Clock::now();
+        auto q = openOutput(out / "fixed-partitions.csv");
+        q << "iteration,PS_Q,PMMA_Q\n";
+        for (int i = 1; i <= repeats; ++i) {
+            timing.begin(i);
+            evaluate();
+            timing.end(i);
+            q << i;
+            for (const auto* molecule : box.Molecs) {
+                if (molecule->molec_type != "HParticle") q << ',' << molecule->Q.real();
+            }
+            q << '\n';
+        }
+        const auto ready = cudaDeviceSynchronize();
+        if (ready != cudaSuccess) throw std::runtime_error(cudaGetErrorString(ready));
+        auto summary = openOutput(out / "fixed-timing.json");
+        summary << "{\"revision\":\"" << MY_GIT_VERSION << "\",\"repeats\":" << repeats
+                << ",\"wall_s\":" << secondsSince(wall)
+                << ",\"density_evals\":" << box.densityEvaluations
+                << ",\"bond_precision\":\"" << (observedBondsInDouble(box) ? "fp64" : "fp32") << "\"}\n";
+        timing.exportTo(out / "fixed-events.csv");
+    }
     const double scale = 1.0 / (box.C * box.Nr);
     writeNpy(out / "phi_ps.npy", box, a.d_density, scale);
     writeNpy(out / "phi_pmma.npy", box, b.d_density, scale);
@@ -420,6 +454,12 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                 << ",\"accessible_fraction\":" << box.Vfree / box.V
                 << ",\"seconds\":" << secondsSince(processStart) << "}\n";
     }
+    const int profileCount = observeInteger("SCFT_MATILDA_PROFILE_UPDATES");
+    const int profileFirst = observeInteger("SCFT_MATILDA_PROFILE_FIRST");
+    if (profileCount > 300 || (profileCount && (profileFirst < 1 || profileFirst > nsteps))) {
+        throw std::runtime_error("The GPU capture window must start inside the solve and contain at most 300 updates");
+    }
+    ScftProfileWindow stepTiming(profileFirst, profileCount);
     int firstPass = 0;
     bool budgetReached = false;
     const auto exportResult = [&] {
@@ -490,6 +530,9 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         std::filesystem::rename(temporary, out / "solver.json");
     };
     for (int step = 0; step < nsteps; ++step) {
+        const bool timed = stepTiming.contains(step + 1);
+        if (timed) stepTiming.begin(step + 1);
+        ScftProfileRange updateRange("accepted update");
         MixStepOutcome mix;
         if (mixer) mix = mixer->advance(step, intervention.get());
         else box.doTimeStep(step);
@@ -497,6 +540,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         const bool native = step >= 50 && !nativeStop && box.converged(step);
         if (native) nativeStop = updates;
         if (updates % checkEvery == 0) {
+            ScftProfileRange checkRange("physical observer");
             const auto first = thrust::make_counting_iterator(0);
             const ObserveNode perNode{deviceData(a.d_density), deviceData(b.d_density),
                 particle ? deviceData(particle->d_density) : nullptr,
@@ -511,6 +555,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             const bool startPolish = polish && !box.fullPrecisionBonds &&
                 (forcePolish ? updates == forcedUpdate : closure <= 0.004);
             if (startPolish) {
+                ScftProfileRange handoverRange("FP64 handover");
                 if (forcePolish) {
                     auto fp32 = openOutput(out / "fp32_handover.json");
                     fp32 << "{\"updates\":" << updates
@@ -567,6 +612,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (phaseTrace) phaseTrace->record(box, model, updates, mix);
         if (residualTrace) residualTrace->record(box, model, *mixer, updates, mix,
                                                 updates == polishUpdate || updates == forcedReset);
+        if (timed) stepTiming.end(updates);
         if (updates % checkEvery == 0 && timeBudget && secondsSince(processStart) >= timeBudget) {
             budgetReached = true;
         }
@@ -591,6 +637,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         }
         ++box.totSteps;
     }
+    stepTiming.exportTo(out / "update-events.csv");
     if (!firstPass) {
         exportResult();
     } else {
