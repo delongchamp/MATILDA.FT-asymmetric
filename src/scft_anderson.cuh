@@ -256,7 +256,9 @@ struct AndersonMixer {
     const ResearchMethod method;
     const PressurePhase pressurePhase;
     thrust::device_vector<double> pressureWeights, accessibility;
-    DeviceField pressureScratch;
+    DeviceField pressureScratch, pressureSums;
+    thrust::device_vector<unsigned char> pressureReduceScratch;
+    size_t pressureReduceBytes = 0;
     thrust::device_vector<double> nearWall;
     double nearWeight = 0;
     bool regionalApplied = false;
@@ -312,6 +314,20 @@ struct AndersonMixer {
             if (particle < 0) throw std::runtime_error("Masked pressure needs an NP field");
             accessibility.resize(box.M);
             pressureScratch.resize(box.M);
+            if (std::getenv("SCFT_MATILDA_PRESSURE_DEVICE_MEAN")) {
+                pressureSums.resize(2);
+                auto* dst = thrust::raw_pointer_cast(pressureSums.data());
+                const auto* scratch = thrust::raw_pointer_cast(pressureScratch.data());
+                const auto* weight = thrust::raw_pointer_cast(accessibility.data());
+                const auto weighted = thrust::make_transform_iterator(thrust::make_counting_iterator(0),
+                                                                       WeightedPressureAt{scratch, weight});
+                size_t directBytes = 0, weightedBytes = 0;
+                checkMixCuda(cub::DeviceReduce::Sum(nullptr, directBytes, scratch, dst, box.M));
+                checkMixCuda(cub::DeviceReduce::Sum(nullptr, weightedBytes, weighted, dst + 1, box.M));
+                pressureReduceBytes = std::max(directBytes, weightedBytes);
+                pressureReduceScratch.resize(pressureReduceBytes);
+                std::cout << "Masked pressure device reduction scratch bytes " << pressureReduceBytes << std::endl;
+            }
             pressureAccessibility<<<blocks(), mixThreads>>>(
                 thrust::raw_pointer_cast(box.Species[particle].d_density.data()), 1.0 / (box.C * box.Nr),
                 thrust::raw_pointer_cast(accessibility.data()), box.M, method == ResearchMethod::ParticlePressure);
@@ -416,17 +432,31 @@ struct AndersonMixer {
         if (localizedPressure(method)) {
             auto* scratch = thrust::raw_pointer_cast(pressureScratch.data());
             const auto* weight = thrust::raw_pointer_cast(accessibility.data());
-            const auto first = thrust::device_pointer_cast(values);
-            const auto delta = pressureScratch.begin();
+            auto* sums = pressureSums.empty() ? nullptr : thrust::raw_pointer_cast(pressureSums.data());
+            auto* workspace = thrust::raw_pointer_cast(pressureReduceScratch.data());
             const double sites = box.M;
-            const Complex mean = thrust::reduce(thrust::device, first, first + box.M, Complex{}) / sites;
-            pressureWindow<<<blocks(), mixThreads>>>(scratch, values, weight, mean, box.M);
+            if (sums) {
+                checkMixCuda(cub::DeviceReduce::Sum(workspace, pressureReduceBytes, values, sums, box.M));
+                pressureDeviceWindow<<<blocks(), mixThreads>>>(scratch, values, weight, sums, box.M);
+            } else {
+                const auto first = thrust::device_pointer_cast(values);
+                const Complex mean = thrust::reduce(thrust::device, first, first + box.M, Complex{}) / sites;
+                pressureWindow<<<blocks(), mixThreads>>>(scratch, values, weight, mean, box.M);
+            }
             box.cufftTransformDouble(scratch, scratch, 1, false);
             multiplyPressure<<<blocks(), mixThreads>>>(scratch, thrust::raw_pointer_cast(pressureWeights.data()), box.M);
             box.cufftTransformDouble(scratch, scratch, -1, false);
-            pressureWindow<<<blocks(), mixThreads>>>(scratch, scratch, weight, Complex{}, box.M);
-            const Complex center = thrust::reduce(thrust::device, delta, delta + box.M, Complex{}) / sites;
-            applyPressureCorrection<<<blocks(), mixThreads>>>(values, scratch, center, box.M);
+            if (sums) {
+                const auto weighted = thrust::make_transform_iterator(thrust::make_counting_iterator(0),
+                                                                       WeightedPressureAt{scratch, weight});
+                checkMixCuda(cub::DeviceReduce::Sum(workspace, pressureReduceBytes, weighted, sums + 1, box.M));
+                applyDevicePressureCorrection<<<blocks(), mixThreads>>>(values, scratch, weight, sums + 1, box.M);
+            } else {
+                pressureWindow<<<blocks(), mixThreads>>>(scratch, scratch, weight, Complex{}, box.M);
+                const auto delta = pressureScratch.begin();
+                const Complex center = thrust::reduce(thrust::device, delta, delta + box.M, Complex{}) / sites;
+                applyPressureCorrection<<<blocks(), mixThreads>>>(values, scratch, center, box.M);
+            }
             return;
         }
         box.cufftTransformDouble(values, values, 1, false);

@@ -47,6 +47,25 @@ __global__ void applyPressureCorrection(Complex* pressure, const Complex* delta,
     if (i < sites) pressure[i] += delta[i] - mean;
 }
 
+struct WeightedPressureAt {
+    const Complex* delta;
+    const double* weight;
+
+    __host__ __device__ Complex operator()(int i) const { return weight[i] * delta[i]; }
+};
+
+__global__ void pressureDeviceWindow(Complex* dst, const Complex* src, const double* weight,
+                                     const Complex* sum, int sites) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < sites) dst[i] = weight[i] * (src[i] - *sum / double(sites));
+}
+
+__global__ void applyDevicePressureCorrection(Complex* pressure, const Complex* delta, const double* weight,
+                                              const Complex* sum, int sites) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < sites) pressure[i] += weight[i] * delta[i] - *sum / double(sites);
+}
+
 __global__ void applyScaledPlain(MixFields fields, int sites, const Complex* x, const Complex* r,
                                  double gain) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
