@@ -152,6 +152,14 @@ __global__ void finishBatch(const Complex* first, const Complex* second,
     secondHistory[i] = frontier[count + i] = frontier[count + i] * second[i];
 }
 
+__global__ void applyTapeWeights(const Complex* first, const Complex* second,
+                                 Complex* history, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    history[i] *= first[i];
+    history[count + i] *= second[i];
+}
+
 __global__ void seedFloatBatch(const Complex* first, const Complex* second,
                                cufftComplex* frontier, Complex* firstHistory, Complex* secondHistory, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -201,16 +209,19 @@ struct BatchedBondExecution {
     thrust::device_vector<cufftComplex> floatFrontier, floatSpectrum;
     thrust::device_vector<double> realSymbol;
     thrust::device_vector<float> floatSymbol;
-    const bool mixed, inPlace, real;
+    std::shared_ptr<thrust::device_vector<Complex>> tape;
+    const bool mixed, inPlace, real, directToTape;
     int eagerSweeps = 0, graphReplays = 0;
     bool warmed = false;
     bool captureFailed = false;
     cudaGraphExec_t graph = nullptr;
     std::vector<const Complex*> capturedInputs, inputs;
-    BatchedBondExecution(FTS_Box& box, bool mixed_, const thrust::device_vector<Complex>& symbol)
+    BatchedBondExecution(FTS_Box& box, bool mixed_, const thrust::device_vector<Complex>& symbol,
+                         int tapeSites, bool directTape)
         : plan(box, 2, mixed_ ? CUFFT_C2C : CUFFT_Z2Z),
           mixed(mixed_), inPlace(optionEnabled("SCFT_MATILDA_BOND_INPLACE")),
-          real(optionEnabled("SCFT_MATILDA_BOND_REAL_SYMBOL")) {
+          real(optionEnabled("SCFT_MATILDA_BOND_REAL_SYMBOL")), directToTape(tapeSites && directTape) {
+        if (tapeSites) tape = std::make_shared<thrust::device_vector<Complex>>(size_t(2) * box.M * tapeSites);
         if (mixed) {
             floatFrontier.resize(size_t(2) * box.M);
             if (!inPlace) floatSpectrum.resize(floatFrontier.size());
@@ -220,8 +231,8 @@ struct BatchedBondExecution {
                     [] __host__ __device__ (Complex value) { return static_cast<float>(value.real()); });
             }
         } else {
-            frontier.resize(size_t(2) * box.M);
-            if (!inPlace) spectrum.resize(frontier.size());
+            if (!directToTape) frontier.resize(size_t(2) * box.M);
+            if (!inPlace) spectrum.resize(size_t(2) * box.M);
             if (real) {
                 realSymbol.resize(box.M);
                 thrust::transform(symbol.begin(), symbol.end(), realSymbol.begin(),
@@ -562,6 +573,7 @@ void LinearMolec::enqueueBatchedSweeps(LinearMolec& other) {
     };
     const auto sweep = [&](Complex* firstTape, Complex* secondTape, bool reverse) {
         const int step = reverse ? -1 : 1;
+        const int stride = bond.tape ? 2 * count : count;
         BlockCursor first{*this, reverse ? numBlocks - 1 : 0, step};
         BlockCursor second{other, reverse ? other.numBlocks - 1 : 0, step};
         for (size_t site = 0; site < size_t(Ntot); ++site) {
@@ -580,6 +592,23 @@ void LinearMolec::enqueueBatchedSweeps(LinearMolec& other) {
                     firstTape + site * count, secondTape + site * count, count);
                 continue;
             }
+            auto* firstLevel = firstTape + site * stride;
+            auto* secondLevel = secondTape + site * stride;
+            if (bond.directToTape) {
+                if (site == 0) {
+                    requireCuda(cudaMemcpyAsync(firstLevel, firstWeight, size_t(count) * sizeof(Complex),
+                                                 cudaMemcpyDeviceToDevice, stream));
+                    requireCuda(cudaMemcpyAsync(secondLevel, secondWeight, size_t(count) * sizeof(Complex),
+                                                 cudaMemcpyDeviceToDevice, stream));
+                    continue;
+                }
+                plan.enqueueZ2Z(firstLevel - stride, spectrum, CUFFT_FORWARD);
+                if (realSymbol) scaleRealBatch<<<grid, threads, 0, stream>>>(realSymbol, spectrum, count);
+                else scaleBatch<<<grid, threads, 0, stream>>>(symbol, spectrum, count);
+                plan.enqueueZ2Z(spectrum, firstLevel, CUFFT_INVERSE);
+                applyTapeWeights<<<grid, threads, 0, stream>>>(firstWeight, secondWeight, firstLevel, count);
+                continue;
+            }
             if (site == 0) {
                 seedBatch<<<grid, threads, 0, stream>>>(firstWeight, secondWeight,
                     frontier, firstTape, secondTape, count);
@@ -590,10 +619,15 @@ void LinearMolec::enqueueBatchedSweeps(LinearMolec& other) {
             else scaleBatch<<<grid, threads, 0, stream>>>(symbol, spectrum, count);
             plan.enqueueZ2Z(spectrum, frontier, CUFFT_INVERSE);
             finishBatch<<<grid, threads, 0, stream>>>(firstWeight, secondWeight, frontier,
-                firstTape + site * count, secondTape + site * count, count);
+                firstLevel, secondLevel, count);
         }
     };
-    sweep(thrust::raw_pointer_cast(d_q.data()), thrust::raw_pointer_cast(other.d_q.data()), false);
+    if (bond.tape) {
+        auto* tape = thrust::raw_pointer_cast(bond.tape->data());
+        sweep(tape, tape + count, false);
+    } else {
+        sweep(thrust::raw_pointer_cast(d_q.data()), thrust::raw_pointer_cast(other.d_q.data()), false);
+    }
     if (!isSymmetric) {
         sweep(thrust::raw_pointer_cast(d_qdag.data()), thrust::raw_pointer_cast(other.d_qdag.data()), true);
     } else {
@@ -626,12 +660,31 @@ bool LinearMolec::calcPairedDensity(LinearMolec& other, bool batch, bool streams
         if (!batchedBond) {
             scftRaceStage("batch_allocate", 0, mybox->densityEvaluations,
                           4 * std::size_t(mybox->M) * (mixed ? sizeof(cufftComplex) : sizeof(Complex)));
-            batchedBond = std::make_unique<BatchedBondExecution>(*mybox, mixed, d_bond_fft);
+            const char* tapeOption = std::getenv("SCFT_MATILDA_BOND_TAPE");
+            const std::string_view tapeMode(tapeOption ? tapeOption : "");
+            const bool layout = !mixed && shareReverse && other.shareReverse && fuseDensity && other.fuseDensity &&
+                (tapeMode == "layout" || (tapeMode == "direct" && !optionEnabled("SCFT_MATILDA_BOND_INPLACE")));
+            if (layout) {
+                thrust::device_vector<Complex>{}.swap(d_q);
+                thrust::device_vector<Complex>{}.swap(other.d_q);
+            }
+            batchedBond = std::make_unique<BatchedBondExecution>(*mybox, mixed, d_bond_fft,
+                                                                layout ? Ntot : 0, tapeMode == "direct");
             scftRaceStage("batch_ready", 0, mybox->densityEvaluations);
             std::cout << (mixed ? "C2C FP32" : "Z2Z FP64") << " batch-two bond plan, "
                       << batchedBond->frontierBytes() << " frontier and spectrum bytes, "
                       << (batchedBond->inPlace ? "in-place" : "out-of-place")
-                      << (batchedBond->real ? ", cached real symbol" : "") << std::endl;
+                      << (batchedBond->real ? ", cached real symbol" : "")
+                      << (batchedBond->tape ? (batchedBond->directToTape ? ", direct-to-tape" : ", paired tape") : "")
+                      << std::endl;
+        }
+        if (batchedBond->tape && (pairedHistory != batchedBond->tape || other.pairedHistory != batchedBond->tape)) {
+            pairedHistory = other.pairedHistory = batchedBond->tape;
+            historyOffset = 0;
+            other.historyOffset = mybox->M;
+        } else if (!batchedBond->tape) {
+            useContiguousHistory();
+            other.useContiguousHistory();
         }
         const auto& plan = batchedBond->plan;
         requireCuda(cudaEventRecord(plan.ready, nullptr));
@@ -640,8 +693,8 @@ bool LinearMolec::calcPairedDensity(LinearMolec& other, bool batch, bool streams
         if (streamBond && streamBond->capture && bond.warmed && !bond.captureFailed) {
             bond.inputs.clear();
             for (auto* molecule : {this, &other}) {
-                bond.inputs.push_back(thrust::raw_pointer_cast(molecule->d_q.data()));
-                bond.inputs.push_back(thrust::raw_pointer_cast(molecule->reverseHistory()));
+                bond.inputs.push_back(thrust::raw_pointer_cast(molecule->contourLevel(0, false)));
+                bond.inputs.push_back(thrust::raw_pointer_cast(molecule->contourLevel(0, true)));
                 for (int species : molecule->intSpecies) {
                     bond.inputs.push_back(thrust::raw_pointer_cast(mybox->Species[species].d_w.data()));
                 }
@@ -688,6 +741,8 @@ bool LinearMolec::calcPairedDensity(LinearMolec& other, bool batch, bool streams
         requireCuda(cudaEventRecord(plan.complete, plan.stream));
         requireCuda(cudaStreamWaitEvent(nullptr, plan.complete));
     } else if (streams) {
+        useContiguousHistory();
+        other.useContiguousHistory();
         if (!streamBond) streamBond = std::make_unique<StreamBondExecution>(false);
         if (!other.streamBond) other.streamBond = std::make_unique<StreamBondExecution>(false);
         submitStreamPropagators(false, true);
@@ -704,7 +759,20 @@ bool LinearMolec::calcPairedDensity(LinearMolec& other, bool batch, bool streams
     return true;
 }
 
+void LinearMolec::useContiguousHistory() {
+    if (!pairedHistory) return;
+    pairedHistory.reset();
+    d_q.resize(size_t(Ntot) * mybox->M);
+}
+
+thrust::device_ptr<const Complex> LinearMolec::contourLevel(int site, bool reverse) const {
+    if (pairedHistory) return pairedHistory->data() + historyOffset + size_t(site) * (2 * mybox->M);
+    const auto first = reverse ? reverseHistory() : d_q.data();
+    return first + size_t(site) * mybox->M;
+}
+
 void LinearMolec::calcPropagators() {
+    useContiguousHistory();
     if (streamBond) {
         submitStreamPropagators(true, false);
     } else {
@@ -805,7 +873,8 @@ void LinearMolec::calcPropagators() {
 }
 
 void LinearMolec::reducePartition() {
-    this->Q = thrust::reduce(d_q.begin()+(Ntot-1)*mybox->M, d_q.begin()+Ntot*mybox->M, thrust::complex<double>(0.0), 
+    const auto terminal = contourLevel(Ntot - 1, false);
+    this->Q = thrust::reduce(terminal, terminal + mybox->M, thrust::complex<double>(0.0),
                         thrust::plus<thrust::complex<double>>()) * mybox->gvol / mybox->V;
 
 
@@ -876,9 +945,9 @@ void LinearMolec::contractDensity() {
             const auto voxel = thrust::make_counting_iterator(0);
             auto& species = mybox->Species[intSpecies[b]];
             const ContourDensity contract{
-                thrust::raw_pointer_cast(d_q.data() + ind * M),
-                thrust::raw_pointer_cast(reverse + (Ntot - 1 - ind) * M),
-                thrust::raw_pointer_cast(species.d_w.data()), factor, N[b], M};
+                thrust::raw_pointer_cast(contourLevel(ind, false)),
+                thrust::raw_pointer_cast(contourLevel(Ntot - 1 - ind, true)),
+                thrust::raw_pointer_cast(species.d_w.data()), factor, N[b], pairedHistory ? 2 * M : M};
             if (directDensity) {
                 thrust::for_each(thrust::device, voxel, voxel + M, AccumulateContourDensity{
                     contract, thrust::raw_pointer_cast(d_density.data() + b * M),

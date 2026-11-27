@@ -28,6 +28,9 @@ class LinearMolec : public FTS_Molec {
 
         std::unique_ptr<StreamBondExecution> streamBond;
         std::unique_ptr<BatchedBondExecution> batchedBond;
+        std::shared_ptr<thrust::device_vector<thrust::complex<double>>> pairedHistory;
+        int historyOffset = 0;
+        void useContiguousHistory();
         void submitStreamPropagators(bool join, bool exclusive);
         void joinStreamPropagators();
         void enqueueBatchedSweeps(LinearMolec& other);
@@ -68,6 +71,7 @@ class LinearMolec : public FTS_Molec {
         LinearMolec(std::istringstream& iss, FTS_Box*);
 
         thrust::device_ptr<const thrust::complex<double>> reverseHistory() const;
+        thrust::device_ptr<const thrust::complex<double>> contourLevel(int site, bool reverse) const;
         void calcPropagators();
         void calcDensity() override;
         bool calcPairedDensity(LinearMolec& other, bool batch, bool streams);
