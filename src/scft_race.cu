@@ -508,7 +508,9 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                  << ",\n  \"anderson_precision_resets\": " << (polishUpdate ? 1 : 0)
                  << ",\n  \"anderson_coefficient_clips\": " << mixer->clippedSteps
                  << ",\n  \"pressure_filter_executions\": " << mixer->pressureFilterExecutions;
-            if (mixer->cacheGram) meta << ",\n  \"anderson_gram_reused_entries\": " << mixer->reusedGramEntries;
+            if (mixer->cacheGram || mixer->cadenceGram) meta << ",\n  \"anderson_gram_reused_entries\": " << mixer->reusedGramEntries;
+            if (mixer->cadenceGram || mixer->tiledGram)
+                meta << ",\n  \"anderson_gram_computed_entries\": " << mixer->computedGramEntries;
             if (mixer->method != ResearchMethod::Direct) {
                 meta << ",\n  \"research_attempts\": " << mixer->researchAttempts
                      << ",\n  \"research_accepted\": " << mixer->researchAccepted

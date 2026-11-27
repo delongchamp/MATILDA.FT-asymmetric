@@ -170,6 +170,45 @@ __global__ void mixGram(const Complex* r, int sites, MixWindow window, double* p
     if (threadIdx.x == 0) parts[blockIdx.x * gridDim.y + blockIdx.y] = totals[0] / sites;
 }
 
+constexpr int maxOrderedGramEntries = maxMixHistory * (maxMixHistory + 3) / 2;
+struct GramTile {
+    int row, first, second;
+};
+struct GramTiles {
+    GramTile values[maxOrderedGramEntries];
+};
+
+__global__ void tiledMixGram(const Complex* r, int sites, MixWindow window, GramTiles tiles, double* parts) {
+    __shared__ double totals[2][mixThreads];
+    const auto [row, first, second] = tiles.values[blockIdx.x];
+    const int width = 3 * sites;
+    double a = 0.0, b = 0.0;
+    for (int i = blockIdx.y * blockDim.x + threadIdx.x; i < width; i += blockDim.x * gridDim.y) {
+        const Complex lhs = residualColumn(r, width, i, window, row);
+        const Complex rhs = residualColumn(r, width, i, window, first);
+        const double weight = i / sites == 2 ? 4.0 : 1.0;
+        a += weight * (lhs.real() * rhs.real() + lhs.imag() * rhs.imag());
+        if (second >= 0) {
+            const Complex rhs2 = residualColumn(r, width, i, window, second);
+            b += weight * (lhs.real() * rhs2.real() + lhs.imag() * rhs2.imag());
+        }
+    }
+    totals[0][threadIdx.x] = a;
+    totals[1][threadIdx.x] = b;
+    __syncthreads();
+    for (int stride = mixThreads / 2; stride; stride /= 2) {
+        if (threadIdx.x < stride) {
+            totals[0][threadIdx.x] += totals[0][threadIdx.x + stride];
+            if (second >= 0) totals[1][threadIdx.x] += totals[1][threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        parts[(2 * blockIdx.x) * gridDim.y + blockIdx.y] = totals[0] / sites;
+        parts[(2 * blockIdx.x + 1) * gridDim.y + blockIdx.y] = totals[1] / sites;
+    }
+}
+
 __global__ void applyMix(MixFields fields, int sites, const Complex* x, const Complex* r, MixWindow window) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= sites) return;
@@ -209,6 +248,8 @@ struct AndersonMixer {
     const MixTrial trial;
     const int cadence;
     const bool ridgeEnabled;
+    const bool cadenceGram = std::getenv("SCFT_MATILDA_GRAM_CADENCE_CACHE") != nullptr;
+    const bool tiledGram = std::getenv("SCFT_MATILDA_GRAM_TILED") != nullptr;
     const bool verifyCache = std::getenv("SCFT_MATILDA_MIX_VERIFY_CACHE") != nullptr;
     DeviceField x, r;
     thrust::device_vector<double> partials;
@@ -227,7 +268,9 @@ struct AndersonMixer {
     using GramMatrix = std::array<double, (maxMixHistory + 1) * (maxMixHistory + 1)>;
     MixWindow cachedWindow{};
     GramMatrix cachedMatrix{};
-    int reusedGramEntries = 0;
+    std::array<uint64_t, maxMixHistory + 1> generations{}, cachedGenerations{};
+    uint64_t generation = 0;
+    int reusedGramEntries = 0, computedGramEntries = 0;
     int head = 0;
     int retained = 1;
     int mixedSteps = 0;
@@ -252,9 +295,14 @@ struct AndersonMixer {
           trial(trial_), cadence(trial == MixTrial::Period4 ? 4 : trial == MixTrial::Period2 ? 2 : 1),
           ridgeEnabled(trial == MixTrial::RidgeFixed || trial == MixTrial::RidgeAdaptive),
           x(size_t(history + 1) * 3 * box.M), r(x.size()),
-          partials(std::max(gramEntryCount(history) * mixPartials, parallelNorm ? parallelNormPartials : 0)),
+          partials(std::max((cadenceGram || tiledGram ? 2 : 1) * gramEntryCount(history) * mixPartials,
+                            parallelNorm ? parallelNormPartials : 0)),
           method(method_), pressurePhase(requestedPressurePhase(localizedPressure(method))),
           pressureWeights(pressureMultiplier(box, pressureCap(method))) {
+        if ((cadenceGram || tiledGram) && !orderedGram)
+            throw std::runtime_error("Cadence and tiled Gram require the ordered backend");
+        if (cadenceGram) std::cout << "Anderson Gram generation cache enabled\n";
+        if (tiledGram) std::cout << "Anderson Gram two-output tiles enabled\n";
         if (localizedPressure(method)) {
             std::cout << "SCFT localized pressure "
                       << (method == ResearchMethod::ParticlePressure ? "particle" : "pore")
@@ -332,6 +380,7 @@ struct AndersonMixer {
         norm = residualNorm(0);
         if (!std::isfinite(norm)) throw std::runtime_error("Nonfinite residual at mixing restart");
         preconditionAcceptedPressure(0);
+        generations[0] = ++generation;
         if (ridgeEnabled) {
             agreement = {};
             const double fitted = pressureFilterActive() ? residualNorm(0) : norm;
@@ -424,32 +473,93 @@ struct AndersonMixer {
         else gramWithLayout<GramLayout::Square>(window, result);
     }
 
-    void coefficientGram(MixWindow window, GramMatrix& result) {
-        ScftProfileRange range("Anderson Gram and host transfer");
-        if (!cacheGram) {
-            gram(window, result.data());
-            return;
-        }
-        const int n = window.history;
-        const int offset = cachedWindow.history - n + 1;
-        // Each coefficient fit is followed by one accepted state. A matching
-        // suffix contains unchanged residual differences, even through wrap.
-        if (n == 1 || (cachedWindow.history > 0 && offset >= 0 &&
-                       std::equal(window.slot, window.slot + n, cachedWindow.slot + offset))) {
-            const int oldWidth = cachedWindow.history + 1;
-            for (int row = 0; row < n - 1; ++row) {
-                for (int column = 0; column <= row; ++column) {
-                    result[row * (n + 1) + column] =
-                        cachedMatrix[(offset + row) * oldWidth + offset + column];
+    void selectedGram(MixWindow window, GramMatrix& result) {
+        const int n = window.history, stride = n + 1;
+        std::array<int, maxMixHistory> previous{};
+        previous.fill(-1);
+        if (cadenceGram) {
+            for (int col = 0; col < n; ++col) {
+                for (int old = 0; old < cachedWindow.history; ++old) {
+                    if (generations[window.slot[col]] == cachedGenerations[old] &&
+                        generations[window.slot[col + 1]] == cachedGenerations[old + 1]) {
+                        previous[col] = old;
+                        break;
+                    }
                 }
             }
-            reusedGramEntries += n * (n - 1) / 2;
-            gramWithLayout<GramLayout::Extend>(window, result.data());
-        } else {
-            gram(window, result.data());
         }
-        cachedWindow = window;
-        cachedMatrix = result;
+        GramTiles tiles{};
+        int count = 0;
+        const auto add = [&](int row, int col) {
+            ++computedGramEntries;
+            if (tiledGram && count && tiles.values[count - 1].row == row &&
+                tiles.values[count - 1].second < 0) {
+                tiles.values[count - 1].second = col;
+            } else {
+                tiles.values[count++] = {row, col, -1};
+            }
+        };
+        for (int row = 0; row < n; ++row) {
+            for (int col = 0; col <= row; ++col) {
+                if (previous[row] >= 0 && previous[col] >= 0) {
+                    result[row * stride + col] = cachedMatrix[
+                        previous[row] * (cachedWindow.history + 1) + previous[col]];
+                    ++reusedGramEntries;
+                } else {
+                    add(row, col);
+                }
+            }
+            add(row, n);
+        }
+        auto* scratch = thrust::raw_pointer_cast(partials.data());
+        tiledMixGram<<<dim3(count, mixPartials), mixThreads>>>(
+            thrust::raw_pointer_cast(r.data()), box.M, window, tiles, scratch);
+        std::array<double, 2 * maxOrderedGramEntries * mixPartials> host{};
+        checkMixCuda(cudaMemcpy(host.data(), scratch, 2 * count * mixPartials * sizeof(double),
+                                cudaMemcpyDeviceToHost));
+        for (int i = 0; i < count; ++i) {
+            const auto [row, first, second] = tiles.values[i];
+            for (int j = 0; j < mixPartials; ++j) {
+                result[row * stride + first] += host[(2 * i) * mixPartials + j];
+                if (second >= 0) result[row * stride + second] += host[(2 * i + 1) * mixPartials + j];
+            }
+        }
+        if (cadenceGram) {
+            cachedWindow = window;
+            cachedMatrix = result;
+            for (int col = 0; col <= n; ++col) cachedGenerations[col] = generations[window.slot[col]];
+        }
+    }
+
+    void coefficientGram(MixWindow window, GramMatrix& result) {
+        ScftProfileRange range("Anderson Gram and host transfer");
+        const int n = window.history;
+        if (cadenceGram || tiledGram) {
+            selectedGram(window, result);
+        } else if (!cacheGram) {
+            gram(window, result.data());
+            return;
+        } else {
+            const int offset = cachedWindow.history - n + 1;
+            // Each coefficient fit is followed by one accepted state. A matching
+            // suffix contains unchanged residual differences, even through wrap.
+            if (n == 1 || (cachedWindow.history > 0 && offset >= 0 &&
+                           std::equal(window.slot, window.slot + n, cachedWindow.slot + offset))) {
+                const int oldWidth = cachedWindow.history + 1;
+                for (int row = 0; row < n - 1; ++row) {
+                    for (int column = 0; column <= row; ++column) {
+                        result[row * (n + 1) + column] =
+                            cachedMatrix[(offset + row) * oldWidth + offset + column];
+                    }
+                }
+                reusedGramEntries += n * (n - 1) / 2;
+                gramWithLayout<GramLayout::Extend>(window, result.data());
+            } else {
+                gram(window, result.data());
+            }
+            cachedWindow = window;
+            cachedMatrix = result;
+        }
         if (verifyCache) {
             GramMatrix full{};
             gram(window, full.data());
@@ -667,8 +777,8 @@ struct AndersonMixer {
             if (trialTrace.is_open()) coefficientSeconds = secondsSince(begin);
         } else if (eligible) {
             ++skippedFits;
-            // Consecutive-fit reuse is invalid after advancing the ring without a fit.
-            cachedWindow.history = 0;
+            // The legacy cache expects consecutive fits. The generation cache checks each difference.
+            if (!cadenceGram) cachedWindow.history = 0;
         }
         const int next = (head + 1) % slots;
         const bool corrected = intervention && intervention->attempt(*this, window, step + 1, next);
@@ -701,6 +811,7 @@ struct AndersonMixer {
         }
         if (!std::isfinite(nextNorm)) throw std::runtime_error("Nonfinite damped mixing residual");
         preconditionAcceptedPressure(next);
+        generations[next] = ++generation;
         if (localizedPressure(method) || method == ResearchMethod::OtherPressure) {
             const char* applied = "identity";
             if (pressureFilterActive()) {
