@@ -68,7 +68,7 @@ public:
             mix.fitPhase ? "fit" : mix.eligible ? "plain" : "warmup";
         const auto precision = observedBondsInDouble(box) ? "fp64" : "fp32";
         const double now = secondsSince(processStart);
-        const double fit = mixer.pressureWeights.empty() ? mixer.norm : mixer.residualNorm(mixer.head);
+        const double fit = mixer.pressureFilterActive() ? mixer.residualNorm(mixer.head) : mixer.norm;
         phases << update << ',' << box.densityEvaluations << ',' << now << ',' << epoch << ','
                << precision << ',' << phase << ',' << mix.attempted << ',' << mix.accepted << ','
                << mix.rejected << ',' << mix.rankReset << ',' << closure << ',' << exchange << ',';

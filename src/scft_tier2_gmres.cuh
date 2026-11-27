@@ -47,6 +47,7 @@ class GmresExperiment final : public MixIntervention {
     const BinaryModel& model;
     const int sites, width, blocks, vectorBlocks, first;
     const bool diagnostic = std::getenv("SCFT_MATILDA_RESIDUAL_TRACE") != nullptr;
+    const bool reuseCorrection = std::getenv("SCFT_MATILDA_GMRES_REUSE_CORRECTION") != nullptr;
     std::array<DeviceField, 3> basis;
     DeviceField raw, work, correction, half;
     std::array<double, 8> stepNorms{};
@@ -104,10 +105,11 @@ public:
           vectorBlocks((width + mixThreads - 1) / mixThreads),
           first(std::getenv("SCFT_MATILDA_GMRES_FIRST_AT")
                 ? observeInteger("SCFT_MATILDA_GMRES_FIRST_AT") : 80),
-          raw(width), work(width), correction(width), fp64(observedBondsInDouble(mix.box)) {
+          raw(width), work(width), correction(reuseCorrection ? 0 : width), fp64(observedBondsInDouble(mix.box)) {
         if (first < 10 || first % 2) throw std::runtime_error("GMRES first attempt requires a scheduled plain update");
         for (auto& v : basis) v.resize(width);
         if (diagnostic) half.resize(width);
+        std::cout << "SCFT GMRES correction buffer " << (reuseCorrection ? "shared" : "separate") << std::endl;
     }
 
     bool attempt(AndersonMixer& mix, MixWindow window, int update, int next) override {
@@ -166,11 +168,13 @@ public:
         for (int i = 0; i < fit.rank; ++i) length = std::hypot(length, coefficient[i]);
         if (!(length > 0) || !std::isfinite(length)) return finish(false, "invalid_step");
         const double scale = std::min(1.0, radius / length);
-        gmresScale<<<vectorBlocks, mixThreads>>>(mixData(correction), deviceData(basis[0]), scale * coefficient[0], width);
+        // This buffer's last read is the default-stream field assignment below.
+        auto* stepValues = mixData(reuseCorrection ? work : correction);
+        gmresScale<<<vectorBlocks, mixThreads>>>(stepValues, deviceData(basis[0]), scale * coefficient[0], width);
         for (int i = 1; i < fit.rank; ++i) {
-            gmresAxpy<<<vectorBlocks, mixThreads>>>(mixData(correction), deviceData(basis[i]), scale * coefficient[i], width);
+            gmresAxpy<<<vectorBlocks, mixThreads>>>(stepValues, deviceData(basis[i]), scale * coefficient[i], width);
         }
-        const ComplexDirection step{{deviceData(correction), nullptr}, {1, 0}, 1};
+        const ComplexDirection step{{stepValues, nullptr}, {1, 0}, 1};
         assignMixFields<<<blocks, mixThreads>>>(mix.fields(), sites, base, step);
         rebuildDensity(mix);
         storeRaw<<<blocks, mixThreads>>>(mix.fields(), sites, mixData(work));

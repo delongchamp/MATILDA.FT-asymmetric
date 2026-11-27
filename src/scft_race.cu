@@ -466,7 +466,8 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                  << ",\n  \"anderson_rank_restarts\": " << mixer->rankRestarts
                  << ",\n  \"anderson_evictions\": " << mixer->evictions
                  << ",\n  \"anderson_precision_resets\": " << (polishUpdate ? 1 : 0)
-                 << ",\n  \"anderson_coefficient_clips\": " << mixer->clippedSteps;
+                 << ",\n  \"anderson_coefficient_clips\": " << mixer->clippedSteps
+                 << ",\n  \"pressure_filter_executions\": " << mixer->pressureFilterExecutions;
             if (mixer->cacheGram) meta << ",\n  \"anderson_gram_reused_entries\": " << mixer->reusedGramEntries;
             if (mixer->method != ResearchMethod::Direct) {
                 meta << ",\n  \"research_attempts\": " << mixer->researchAttempts

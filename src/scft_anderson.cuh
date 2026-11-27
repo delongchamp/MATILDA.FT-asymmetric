@@ -213,6 +213,7 @@ struct AndersonMixer {
     DeviceField x, r;
     thrust::device_vector<double> partials;
     const ResearchMethod method;
+    const PressurePhase pressurePhase;
     thrust::device_vector<double> pressureWeights, accessibility;
     DeviceField pressureScratch;
     thrust::device_vector<double> nearWall;
@@ -221,6 +222,7 @@ struct AndersonMixer {
     std::string regionalDetail;
     std::ofstream researchTrace;
     int researchAttempts = 0, researchAccepted = 0, researchExtraEvals = 0;
+    int pressureFilterExecutions = 0;
     bool bbReady = false;
     using GramMatrix = std::array<double, (maxMixHistory + 1) * (maxMixHistory + 1)>;
     MixWindow cachedWindow{};
@@ -251,14 +253,20 @@ struct AndersonMixer {
           ridgeEnabled(trial == MixTrial::RidgeFixed || trial == MixTrial::RidgeAdaptive),
           x(size_t(history + 1) * 3 * box.M), r(x.size()),
           partials(std::max(gramEntryCount(history) * mixPartials, parallelNorm ? parallelNormPartials : 0)),
-          method(method_), pressureWeights(pressureMultiplier(box, pressureCap(method))) {
-        if (method == ResearchMethod::MaskedPressure) {
+          method(method_), pressurePhase(requestedPressurePhase(localizedPressure(method))),
+          pressureWeights(pressureMultiplier(box, pressureCap(method))) {
+        if (localizedPressure(method)) {
+            std::cout << "SCFT localized pressure "
+                      << (method == ResearchMethod::ParticlePressure ? "particle" : "pore")
+                      << " phase "
+                      << (pressurePhase == PressurePhase::Both ? "both" :
+                          pressurePhase == PressurePhase::AfterPolish ? "fp64" : "fp32") << std::endl;
             if (particle < 0) throw std::runtime_error("Masked pressure needs an NP field");
             accessibility.resize(box.M);
             pressureScratch.resize(box.M);
             pressureAccessibility<<<blocks(), mixThreads>>>(
                 thrust::raw_pointer_cast(box.Species[particle].d_density.data()), 1.0 / (box.C * box.Nr),
-                thrust::raw_pointer_cast(accessibility.data()), box.M);
+                thrust::raw_pointer_cast(accessibility.data()), box.M, method == ResearchMethod::ParticlePressure);
             const double inverseSites = 1.0 / box.M;
             offsetPressureSymbol<<<blocks(), mixThreads>>>(
                 thrust::raw_pointer_cast(pressureWeights.data()), inverseSites, box.M);
@@ -300,7 +308,7 @@ struct AndersonMixer {
 
     static const char* pressureCap(ResearchMethod choice) {
         const char* native = std::getenv("SCFT_MATILDA_MIX_PRESSURE_CAP");
-        if (choice == ResearchMethod::MaskedPressure) return "1.5";
+        if (localizedPressure(choice)) return "1.5";
         if (choice == ResearchMethod::OtherPressure) return native ? nullptr : "1.5";
         return native;
     }
@@ -326,7 +334,7 @@ struct AndersonMixer {
         preconditionAcceptedPressure(0);
         if (ridgeEnabled) {
             agreement = {};
-            const double fitted = pressureWeights.empty() ? norm : residualNorm(0);
+            const double fitted = pressureFilterActive() ? residualNorm(0) : norm;
             agreement.currentSquare = fitted * fitted;
         }
     }
@@ -343,12 +351,19 @@ struct AndersonMixer {
 
     int blocks() const { return (box.M + mixThreads - 1) / mixThreads; }
 
+    bool pressureFilterActive() const {
+        if (pressureWeights.empty()) return false;
+        if (pressurePhase == PressurePhase::Both) return true;
+        return observedBondsInDouble(box) == (pressurePhase == PressurePhase::AfterPolish);
+    }
+
     void preconditionAcceptedPressure(int slot) {
-        if (pressureWeights.empty()) return;
+        if (!pressureFilterActive()) return;
+        ++pressureFilterExecutions;
         // The current residual is raw through the growth test. Only accepted
         // states enter the preconditioned fit and update.
         auto* values = thrust::raw_pointer_cast(r.data()) + size_t(slot) * 3 * box.M;
-        if (method == ResearchMethod::MaskedPressure) {
+        if (localizedPressure(method)) {
             auto* scratch = thrust::raw_pointer_cast(pressureScratch.data());
             const auto* weight = thrust::raw_pointer_cast(accessibility.data());
             const auto first = thrust::device_pointer_cast(values);
@@ -680,14 +695,17 @@ struct AndersonMixer {
         }
         if (!std::isfinite(nextNorm)) throw std::runtime_error("Nonfinite damped mixing residual");
         preconditionAcceptedPressure(next);
-        if (method == ResearchMethod::MaskedPressure || method == ResearchMethod::OtherPressure) {
-            researchEvent(step + 1, "pressure", true, 0,
-                          method == ResearchMethod::MaskedPressure ? "masked" :
-                          pressureWeights.empty() ? "identity" : "uniform");
+        if (localizedPressure(method) || method == ResearchMethod::OtherPressure) {
+            const char* applied = "identity";
+            if (pressureFilterActive()) {
+                applied = method == ResearchMethod::MaskedPressure ? "masked" :
+                          method == ResearchMethod::ParticlePressure ? "particle" : "uniform";
+            }
+            researchEvent(step + 1, "pressure", pressureFilterActive(), 0, applied);
         }
         if (ridgeEnabled) {
             const auto begin = Clock::now();
-            const double fitted = pressureWeights.empty() ? nextNorm : residualNorm(next);
+            const double fitted = pressureFilterActive() ? residualNorm(next) : nextNorm;
             normSeconds = secondsSince(begin);
             const double nextSquare = fitted * fitted;
             if (window.history) {
@@ -714,7 +732,7 @@ struct AndersonMixer {
             trialTrace << ',' << nextNorm << ',';
             if (ridgeEnabled) trialTrace << std::sqrt(agreement.currentSquare);
             else if (std::getenv("SCFT_MATILDA_RESIDUAL_TRACE")) {
-                trialTrace << (pressureWeights.empty() ? nextNorm : residualNorm(next));
+                trialTrace << (pressureFilterActive() ? residualNorm(next) : nextNorm);
             }
             trialTrace << ',' << coefficientSeconds << ',' << normSeconds << ',' << corrected << '\n' << std::flush;
         }

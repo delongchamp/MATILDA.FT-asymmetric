@@ -1,4 +1,4 @@
-enum class ResearchMethod { Direct, OtherPressure, MaskedPressure, BB1, Regional, GMRES };
+enum class ResearchMethod { Direct, OtherPressure, MaskedPressure, ParticlePressure, BB1, Regional, GMRES };
 
 ResearchMethod requestedResearchMethod() {
     const char* option = std::getenv("SCFT_MATILDA_RESEARCH_METHOD");
@@ -6,15 +6,34 @@ ResearchMethod requestedResearchMethod() {
     const std::string_view name(option);
     if (name == "pressure_other") return ResearchMethod::OtherPressure;
     if (name == "pressure_mask") return ResearchMethod::MaskedPressure;
+    if (name == "pressure_particle") return ResearchMethod::ParticlePressure;
     if (name == "bb1") return ResearchMethod::BB1;
     if (name == "regional") return ResearchMethod::Regional;
     if (name == "gmres3") return ResearchMethod::GMRES;
     throw std::runtime_error("Unsupported SCFT research method " + std::string(name));
 }
 
-__global__ void pressureAccessibility(const Complex* mask, double scale, double* weights, int sites) {
+enum class PressurePhase { Both, BeforePolish, AfterPolish };
+
+PressurePhase requestedPressurePhase(bool localized) {
+    const char* env = std::getenv("SCFT_MATILDA_PRESSURE_PHASE");
+    if (!env || std::string_view(env) == "both") return PressurePhase::Both;
+    if (!localized) throw std::runtime_error("A pressure phase requires a localized pressure filter");
+    if (std::string_view(env) == "fp32") return PressurePhase::BeforePolish;
+    if (std::string_view(env) == "fp64") return PressurePhase::AfterPolish;
+    throw std::runtime_error("Select both, fp32 or fp64 for SCFT_MATILDA_PRESSURE_PHASE");
+}
+
+bool localizedPressure(ResearchMethod method) {
+    return method == ResearchMethod::MaskedPressure || method == ResearchMethod::ParticlePressure;
+}
+
+__global__ void pressureAccessibility(const Complex* mask, double scale, double* weights, int sites, bool particle) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < sites) weights[i] = sqrt(fmin(1.0, fmax(0.0, 1.0 - scale * mask[i].real())));
+    if (i < sites) {
+        const double fraction = scale * mask[i].real();
+        weights[i] = sqrt(fmin(1.0, fmax(0.0, particle ? fraction : 1.0 - fraction)));
+    }
 }
 
 __global__ void pressureWindow(Complex* dest, const Complex* source, const double* weight,
