@@ -63,13 +63,14 @@ struct StreamBondPlan {
     cufftHandle fft = 0;
     size_t workspaceBytes = 0;
 
-    explicit StreamBondPlan(FTS_Box& box, int batch = 1, cufftType type = CUFFT_Z2Z) {
+    explicit StreamBondPlan(FTS_Box& box, int batch = 1, cufftType type = CUFFT_Z2Z,
+                            bool explicitLayout = false) {
         try {
             requireCuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
             requireCuda(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
             requireCuda(cudaEventCreateWithFlags(&complete, cudaEventDisableTiming));
             requireFft(cufftCreate(&fft));
-            if (batch == 2) {
+            if (batch == 2 || explicitLayout) {
                 const int dim = box.returnDimension();
                 int lengths[3];
                 for (int j = 0; j < dim; ++j) lengths[j] = box.Nx[dim - 1 - j];
@@ -211,8 +212,21 @@ __global__ void finishFloatBatch(const Complex* first, const Complex* second, cu
 }
 }
 
+namespace {
+int independentBondStreams() {
+    const char* value = std::getenv("SCFT_MATILDA_BOND_SPLIT");
+    if (!value) return 0;
+    const std::string_view option(value);
+    if (option == "serial") return 1;
+    if (option == "concurrent") return 2;
+    throw std::runtime_error("Select serial or concurrent for SCFT_MATILDA_BOND_SPLIT");
+}
+}
+
 struct BatchedBondExecution {
+    const int independent;
     StreamBondPlan plan;
+    std::unique_ptr<StreamBondPlan> secondPlan;
     thrust::device_vector<Complex> frontier, spectrum;
     thrust::device_vector<cufftComplex> floatFrontier, floatSpectrum;
     thrust::device_vector<double> realSymbol;
@@ -226,9 +240,13 @@ struct BatchedBondExecution {
     std::vector<const Complex*> capturedInputs, inputs;
     BatchedBondExecution(FTS_Box& box, bool mixed_, const thrust::device_vector<Complex>& symbol,
                          int tapeSites, bool directTape)
-        : plan(box, 2, mixed_ ? CUFFT_C2C : CUFFT_Z2Z),
+        : independent(independentBondStreams()),
+          plan(box, independent ? 1 : 2, mixed_ ? CUFFT_C2C : CUFFT_Z2Z, independent != 0),
           mixed(mixed_), inPlace(optionEnabled("SCFT_MATILDA_BOND_INPLACE")),
           real(optionEnabled("SCFT_MATILDA_BOND_REAL_SYMBOL")), directToTape(tapeSites && directTape) {
+        if (independent == 2) {
+            secondPlan = std::make_unique<StreamBondPlan>(box, 1, mixed ? CUFFT_C2C : CUFFT_Z2Z, true);
+        }
         if (tapeSites) tape = std::make_shared<thrust::device_vector<Complex>>(size_t(2) * box.M * tapeSites);
         if (mixed) {
             floatFrontier.resize(size_t(2) * box.M);
@@ -248,11 +266,28 @@ struct BatchedBondExecution {
             }
         }
     }
+    template<class T, class Transform>
+    void transform(T* input, T* output, int direction, size_t sites, Transform enqueue) const {
+        if (secondPlan) {
+            requireCuda(cudaEventRecord(secondPlan->ready, plan.stream));
+            requireCuda(cudaStreamWaitEvent(secondPlan->stream, secondPlan->ready));
+        }
+        (plan.*enqueue)(input, output, direction);
+        if (!independent) return;
+        if (secondPlan) {
+            ((*secondPlan).*enqueue)(input + sites, output + sites, direction);
+            requireCuda(cudaEventRecord(secondPlan->complete, secondPlan->stream));
+            requireCuda(cudaStreamWaitEvent(plan.stream, secondPlan->complete));
+        } else {
+            (plan.*enqueue)(input + sites, output + sites, direction);
+        }
+    }
     size_t frontierBytes() const {
         return sizeof(Complex) * (frontier.size() + spectrum.size()) +
                sizeof(cufftComplex) * (floatFrontier.size() + floatSpectrum.size());
     }
     ~BatchedBondExecution() {
+        cudaStreamSynchronize(plan.stream);
         std::cout << "Batch-two " << (mixed ? "C2C" : "Z2Z") << " counters: eager " << eagerSweeps
                   << ", replays " << graphReplays << ", capture failed " << captureFailed << std::endl;
         if (graph) cudaGraphExecDestroy(graph);
@@ -593,9 +628,9 @@ void LinearMolec::enqueueBatchedSweeps(LinearMolec& other) {
                         floatFrontier, firstTape, secondTape, count);
                     continue;
                 }
-                plan.enqueueC2C(floatFrontier, floatSpectrum, CUFFT_FORWARD);
+                bond.transform(floatFrontier, floatSpectrum, CUFFT_FORWARD, count, &StreamBondPlan::enqueueC2C);
                 scaleFloatBatch<<<grid, threads, 0, stream>>>(symbol, floatSymbol, floatSpectrum, count);
-                plan.enqueueC2C(floatSpectrum, floatFrontier, CUFFT_INVERSE);
+                bond.transform(floatSpectrum, floatFrontier, CUFFT_INVERSE, count, &StreamBondPlan::enqueueC2C);
                 finishFloatBatch<<<grid, threads, 0, stream>>>(firstWeight, secondWeight, floatFrontier,
                     firstTape + site * count, secondTape + site * count, count);
                 continue;
@@ -622,10 +657,10 @@ void LinearMolec::enqueueBatchedSweeps(LinearMolec& other) {
                     frontier, firstTape, secondTape, count);
                 continue;
             }
-            plan.enqueueZ2Z(frontier, spectrum, CUFFT_FORWARD);
+            bond.transform(frontier, spectrum, CUFFT_FORWARD, count, &StreamBondPlan::enqueueZ2Z);
             if (realSymbol) scaleRealBatch<<<grid, threads, 0, stream>>>(realSymbol, spectrum, count);
             else scaleBatch<<<grid, threads, 0, stream>>>(symbol, spectrum, count);
-            plan.enqueueZ2Z(spectrum, frontier, CUFFT_INVERSE);
+            bond.transform(spectrum, frontier, CUFFT_INVERSE, count, &StreamBondPlan::enqueueZ2Z);
             finishBatch<<<grid, threads, 0, stream>>>(firstWeight, secondWeight, frontier,
                 firstLevel, secondLevel, count);
         }
@@ -670,7 +705,7 @@ bool LinearMolec::calcPairedDensity(LinearMolec& other, bool batch, bool streams
                           4 * std::size_t(mybox->M) * (mixed ? sizeof(cufftComplex) : sizeof(Complex)));
             const char* tapeOption = std::getenv("SCFT_MATILDA_BOND_TAPE");
             const std::string_view tapeMode(tapeOption ? tapeOption : "");
-            const bool layout = !mixed && shareReverse && other.shareReverse && fuseDensity && other.fuseDensity &&
+            const bool layout = !mixed && independentBondStreams() == 0 && shareReverse && other.shareReverse && fuseDensity && other.fuseDensity &&
                 (tapeMode == "layout" || (tapeMode == "direct" && !optionEnabled("SCFT_MATILDA_BOND_INPLACE")));
             if (layout) {
                 thrust::device_vector<Complex>{}.swap(d_q);
@@ -682,6 +717,8 @@ bool LinearMolec::calcPairedDensity(LinearMolec& other, bool batch, bool streams
             std::cout << (mixed ? "C2C FP32" : "Z2Z FP64") << " batch-two bond plan, "
                       << batchedBond->frontierBytes() << " frontier and spectrum bytes, "
                       << (batchedBond->inPlace ? "in-place" : "out-of-place")
+                      << (batchedBond->independent ? (batchedBond->secondPlan
+                            ? ", independent FFTs (two streams)" : ", independent FFTs (one stream)") : "")
                       << (batchedBond->real ? ", cached real symbol" : "")
                       << (batchedBond->tape ? (batchedBond->directToTape ? ", direct-to-tape" : ", paired tape") : "")
                       << std::endl;
@@ -698,7 +735,7 @@ bool LinearMolec::calcPairedDensity(LinearMolec& other, bool batch, bool streams
         requireCuda(cudaEventRecord(plan.ready, nullptr));
         requireCuda(cudaStreamWaitEvent(plan.stream, plan.ready));
         auto& bond = *batchedBond;
-        if (streamBond && streamBond->capture && bond.warmed && !bond.captureFailed) {
+        if (streamBond && streamBond->capture && !bond.independent && bond.warmed && !bond.captureFailed) {
             bond.inputs.clear();
             for (auto* molecule : {this, &other}) {
                 bond.inputs.push_back(thrust::raw_pointer_cast(molecule->contourLevel(0, false)));
