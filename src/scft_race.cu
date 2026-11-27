@@ -315,14 +315,15 @@ void runFixed(FTS_Box& box, const BinaryModel& model, const Path& out) {
         ScftProfileWindow timing(1, repeats);
         const auto wall = Clock::now();
         auto q = openOutput(out / "fixed-partitions.csv");
-        q << "iteration,PS_Q,PMMA_Q\n";
+        q << "iteration,PS_Q_real,PS_Q_imag,PMMA_Q_real,PMMA_Q_imag\n";
         for (int i = 1; i <= repeats; ++i) {
             timing.begin(i);
             evaluate();
             timing.end(i);
             q << i;
             for (const auto* molecule : box.Molecs) {
-                if (molecule->molec_type != "HParticle") q << ',' << molecule->Q.real();
+                if (molecule->molec_type != "HParticle")
+                    q << ',' << molecule->Q.real() << ',' << molecule->Q.imag();
             }
             q << '\n';
         }

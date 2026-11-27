@@ -11,6 +11,7 @@
 #include <thrust/execution_policy.h>
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <stdexcept>
@@ -170,6 +171,13 @@ __global__ void seedFloatBatch(const Complex* first, const Complex* second,
     frontier[count + i] = make_cuFloatComplex(static_cast<float>(second[i].real()), static_cast<float>(second[i].imag()));
 }
 
+template<class Real>
+struct BondRealPart {
+    __host__ __device__ Real operator()(Complex value) const {
+        return static_cast<Real>(value.real());
+    }
+};
+
 __global__ void scaleRealBatch(const double* symbol, Complex* spectrum, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -228,7 +236,7 @@ struct BatchedBondExecution {
             if (real) {
                 floatSymbol.resize(box.M);
                 thrust::transform(symbol.begin(), symbol.end(), floatSymbol.begin(),
-                    [] __host__ __device__ (Complex value) { return static_cast<float>(value.real()); });
+                    BondRealPart<float>{});
             }
         } else {
             if (!directToTape) frontier.resize(size_t(2) * box.M);
@@ -236,7 +244,7 @@ struct BatchedBondExecution {
             if (real) {
                 realSymbol.resize(box.M);
                 thrust::transform(symbol.begin(), symbol.end(), realSymbol.begin(),
-                    [] __host__ __device__ (Complex value) { return value.real(); });
+                    BondRealPart<double>{});
             }
         }
     }
@@ -944,9 +952,10 @@ void LinearMolec::contractDensity() {
         if (fuseDensity) {
             const auto voxel = thrust::make_counting_iterator(0);
             auto& species = mybox->Species[intSpecies[b]];
+            const int start = std::min(ind, Ntot - 1);
             const ContourDensity contract{
-                thrust::raw_pointer_cast(contourLevel(ind, false)),
-                thrust::raw_pointer_cast(contourLevel(Ntot - 1 - ind, true)),
+                thrust::raw_pointer_cast(contourLevel(start, false)),
+                thrust::raw_pointer_cast(contourLevel(Ntot - 1 - start, true)),
                 thrust::raw_pointer_cast(species.d_w.data()), factor, N[b], pairedHistory ? 2 * M : M};
             if (directDensity) {
                 thrust::for_each(thrust::device, voxel, voxel + M, AccumulateContourDensity{
