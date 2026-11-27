@@ -204,8 +204,8 @@ __global__ void tiledMixGram(const Complex* r, int sites, MixWindow window, Gram
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        parts[(2 * blockIdx.x) * gridDim.y + blockIdx.y] = totals[0] / sites;
-        parts[(2 * blockIdx.x + 1) * gridDim.y + blockIdx.y] = totals[1] / sites;
+        parts[(2 * blockIdx.x) * gridDim.y + blockIdx.y] = totals[0][0] / sites;
+        parts[(2 * blockIdx.x + 1) * gridDim.y + blockIdx.y] = totals[1][0] / sites;
     }
 }
 
