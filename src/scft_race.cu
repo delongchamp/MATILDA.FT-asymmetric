@@ -295,6 +295,34 @@ void writeTier2Clock(const Path& out) {
 
 #include "scft_profile_window.cuh"
 
+void runPressureProbe(FTS_Box& box, const BinaryModel& model, const Path& out) {
+    auto mixer = createAnderson(box, model);
+    if (!mixer || mixer->accessibility.empty())
+        throw std::runtime_error("The pressure probe requires an active localized pressure filter");
+    const auto registered = mixer->accessibility;
+    thrust::host_vector<Complex> nonuniform(box.M);
+    for (int i = 0; i < box.M; ++i) {
+        const double x = 2 * std::acos(-1.0) * (i % box.Nx[0]) / box.Nx[0];
+        const double y = 2 * std::acos(-1.0) * (i / box.Nx[0] % box.Nx[1]) / box.Nx[1];
+        nonuniform[i] = Complex(0.17 + 0.03 * std::cos(x + y), -0.26 + 0.04 * std::sin(x - y));
+    }
+    writeNpy(out / "pressure-input.npy", box, nonuniform, 1.0, true);
+    writeNpy(out / "pressure-multiplier.npy", box, thrust::host_vector<Complex>(mixer->pressureWeights), box.M);
+    for (const std::string mode : {"zero", "one", "registered", "constant"}) {
+        if (mode == "zero" || mode == "one") {
+            thrust::fill(mixer->accessibility.begin(), mixer->accessibility.end(), mode == "zero" ? 0.0 : 1.0);
+        } else {
+            mixer->accessibility = registered;
+        }
+        writeNpy(out / ("pressure-weight-" + mode + ".npy"), box, thrust::host_vector<Complex>(mixer->accessibility), 1.0);
+        if (mode == "constant") thrust::fill_n(mixer->r.begin(), box.M, Complex(0.17, -0.26));
+        else thrust::copy(nonuniform.begin(), nonuniform.end(), mixer->r.begin());
+        mixer->preconditionAcceptedPressure(0);
+        const thrust::host_vector<Complex> values(mixer->r.begin(), mixer->r.begin() + box.M);
+        writeNpy(out / ("pressure-output-" + mode + ".npy"), box, values, 1.0, true);
+    }
+}
+
 void runFixed(FTS_Box& box, const BinaryModel& model, const Path& out) {
     const char* input = std::getenv("SCFT_MATILDA_FIXED_DIR");
     if (input == nullptr) throw std::runtime_error("Set SCFT_MATILDA_FIXED_DIR");
@@ -708,6 +736,7 @@ void runScftRace(FTS_Box& box, int nsteps, const char* mode) {
         }
         const BinaryModel model(box);
         if (operation == "fixed") runFixed(box, model, output);
+        else if (operation == "pressure-probe") runPressureProbe(box, model, output);
         else if (operation == "aux-start") {
             writeTier2Clock(output);
             writeAuxiliaries(box, Path(output) / "auxiliary");
@@ -717,7 +746,7 @@ void runScftRace(FTS_Box& box, int nsteps, const char* mode) {
         } else if (operation == "observe" || operation == "native-observe") {
             runObserved(box, model, output, nsteps, operation == "native-observe");
         } else {
-            throw std::runtime_error("Select fixed, mask, aux-start, observe or native-observe");
+            throw std::runtime_error("Select fixed, mask, aux-start, pressure-probe, observe or native-observe");
         }
     } catch (const std::exception& error) {
         die(error.what());
