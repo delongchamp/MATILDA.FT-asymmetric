@@ -28,12 +28,14 @@ bool localizedPressure(ResearchMethod method) {
     return method == ResearchMethod::MaskedPressure || method == ResearchMethod::ParticlePressure;
 }
 
-__global__ void pressureAccessibility(const Complex* mask, double scale, double* weights, int sites, bool particle) {
+__global__ void pressureAccessibility(const Complex* mask, double scale, double* weights, int sites) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < sites) {
-        const double fraction = scale * mask[i].real();
-        weights[i] = sqrt(fmin(1.0, fmax(0.0, particle ? fraction : 1.0 - fraction)));
-    }
+    if (i < sites) weights[i] = sqrt(fmin(1.0, fmax(0.0, 1.0 - scale * mask[i].real())));
+}
+
+__global__ void pressureParticleWeight(const Complex* mask, double scale, double* weights, int sites) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < sites) weights[i] = sqrt(fmin(1.0, fmax(0.0, scale * mask[i].real())));
 }
 
 __global__ void pressureWindow(Complex* dest, const Complex* source, const double* weight,

@@ -328,9 +328,14 @@ struct AndersonMixer {
                 pressureReduceScratch.resize(pressureReduceBytes);
                 std::cout << "Masked pressure device reduction scratch bytes " << pressureReduceBytes << std::endl;
             }
-            pressureAccessibility<<<blocks(), mixThreads>>>(
-                thrust::raw_pointer_cast(box.Species[particle].d_density.data()), 1.0 / (box.C * box.Nr),
-                thrust::raw_pointer_cast(accessibility.data()), box.M, method == ResearchMethod::ParticlePressure);
+            const auto* mask = thrust::raw_pointer_cast(box.Species[particle].d_density.data());
+            auto* weights = thrust::raw_pointer_cast(accessibility.data());
+            const double scale = 1.0 / (box.C * box.Nr);
+            if (method == ResearchMethod::ParticlePressure) {
+                pressureParticleWeight<<<blocks(), mixThreads>>>(mask, scale, weights, box.M);
+            } else {
+                pressureAccessibility<<<blocks(), mixThreads>>>(mask, scale, weights, box.M);
+            }
             const double inverseSites = 1.0 / box.M;
             offsetPressureSymbol<<<blocks(), mixThreads>>>(
                 thrust::raw_pointer_cast(pressureWeights.data()), inverseSites, box.M);
