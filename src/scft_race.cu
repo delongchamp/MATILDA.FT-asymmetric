@@ -2,6 +2,7 @@
 // Part of MATILDA.FT, released under the GNU Public License version 2 (GPLv2).
 
 #include "scft_race.h"
+#include "scft_stability.h"
 #include "FTS_Box.h"
 #include "fts_moleculeHParticle.h"
 #include "fts_molecule_linear.h"
@@ -586,6 +587,16 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     const int milestone = observeInteger("SCFT_MATILDA_OBSERVE_MILESTONE_S");
     int nextMilestone = milestone;
     const int tailUpdates = observeInteger("SCFT_MATILDA_ENDPOINT_TAIL");
+    const bool stableStop = std::getenv("SCFT_MATILDA_STABLE_ENDPOINT") != nullptr;
+    if (stableStop && (!mixer || stopAtNative || stopAtClosure || prepare || tailUpdates)) {
+        throw std::runtime_error("Stable stopping requires an ordinary observed solve without a native endpoint tail");
+    }
+    ScftStability stability;
+    std::ofstream stableEvents;
+    if (stableStop) {
+        stableEvents = openOutput(out / "stability-events.csv");
+        stableEvents << "event,update,candidate_update,field_evals,native_seconds,cumulative_native_seconds\n";
+    }
     if (stopAtClosure && (stopAtNative || prepare || tailUpdates)) {
         throw std::runtime_error("Closure-only stopping requires an observed solve without an endpoint tail");
     }
@@ -606,7 +617,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         compositionTrace = std::make_unique<CompositionLagTrace>(out, box.M, compositionLag);
     }
     std::unique_ptr<RegisteredCompositionTrace> registeredTrace;
-    if (std::getenv("SCFT_MATILDA_LONG_LAGS"))
+    if (stableStop || std::getenv("SCFT_MATILDA_LONG_LAGS"))
         registeredTrace = std::make_unique<RegisteredCompositionTrace>(out, box.M);
     std::unique_ptr<Tier2ResidualTrace> residualTrace;
     if (mixer && std::getenv("SCFT_MATILDA_RESIDUAL_TRACE")) {
@@ -686,6 +697,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         auto coldSeconds = elapsedPrefix + secondsSince(processStart);
         io.values(coldSeconds);
         if (!io.saving()) elapsedPrefix = coldSeconds;
+        if (stableStop) io.values(stability.streak, stability.candidate, stability.verified);
     };
     if (restorePath) {
         CheckpointIO io(restorePath, false);
@@ -707,27 +719,33 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         scftRaceStage("checkpoint_published", updates, box.densityEvaluations);
     };
     bool savedTimedCheckpoint = false;
-    const auto exportResult = [&] {
+    const auto exportResult = [&](const Path& directory, bool fields = true) {
         const auto result = cudaDeviceSynchronize();
         if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
         const double solveSeconds = secondsSince(solveStart);
-        scftRaceStage("host_copy_begin", updates, box.densityEvaluations);
-        const thrust::host_vector<Complex> finalA = a.d_density, finalB = b.d_density;
-        const double timeToFields = secondsSince(processStart);
-        scftRaceStage("fields_ready", updates, box.densityEvaluations);
-        const auto exportStart = Clock::now();
-        writeNpy(out / "phi_ps.npy", box, finalA, scale);
-        writeNpy(out / "phi_pmma.npy", box, finalB, scale);
-        writeNpy(out / "initial_w_ps.npy", box, startA, 1.0, true);
-        writeNpy(out / "initial_w_pmma.npy", box, startB, 1.0, true);
-        writeNpy(out / "w_ps.npy", box, a.d_w, 1.0, true);
-        writeNpy(out / "w_pmma.npy", box, b.d_w, 1.0, true);
-        if (particle) writeNpy(out / "np_fraction.npy", box, particle->d_density, scale);
-        writePartitions(out / "fixed.json", box);
-        if (saveAux) writeAuxiliaries(box, out / "auxiliary");
-        if (std::getenv("SCFT_MATILDA_EXPORT_RAW_FORCE")) exportFullForces(box, model, out / "raw-force");
-        scftRaceStage("export_done", updates, box.densityEvaluations);
-        const Path temporary = out / "solver.tmp";
+        double timeToFields = 0.0, exportSeconds = 0.0, timeToExport = 0.0;
+        if (fields) {
+            scftRaceStage("host_copy_begin", updates, box.densityEvaluations);
+            const thrust::host_vector<Complex> finalA = a.d_density, finalB = b.d_density;
+            timeToFields = secondsSince(processStart);
+            scftRaceStage("fields_ready", updates, box.densityEvaluations);
+            const auto exportStart = Clock::now();
+            writeNpy(directory / "phi_ps.npy", box, finalA, scale);
+            writeNpy(directory / "phi_pmma.npy", box, finalB, scale);
+            writeNpy(directory / "initial_w_ps.npy", box, startA, 1.0, true);
+            writeNpy(directory / "initial_w_pmma.npy", box, startB, 1.0, true);
+            writeNpy(directory / "w_ps.npy", box, a.d_w, 1.0, true);
+            writeNpy(directory / "w_pmma.npy", box, b.d_w, 1.0, true);
+            if (particle) writeNpy(directory / "np_fraction.npy", box, particle->d_density, scale);
+            writePartitions(directory / "fixed.json", box);
+            if (saveAux) writeAuxiliaries(box, directory / "auxiliary");
+            timeToExport = secondsSince(processStart);
+            if (std::getenv("SCFT_MATILDA_EXPORT_RAW_FORCE"))
+                exportFullForces(box, model, directory / "raw-force");
+            scftRaceStage("export_done", updates, box.densityEvaluations);
+            exportSeconds = secondsSince(exportStart);
+        }
+        const Path temporary = directory / "solver.tmp";
         auto meta = openOutput(temporary);
         meta << "{\n  \"revision\": \"" << MY_GIT_VERSION << "\",\n  \"converged\": " <<
             (converged && !forcePolish && !forcedReset && updates % checkEvery == 0 ? "true" : "false") <<
@@ -736,10 +754,13 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (nativeStop) meta << nativeStop;
         else meta << "null";
         meta << ",\n  \"last_common_check_update\": " << updates / checkEvery * checkEvery <<
-            ",\n  \"time_to_fields_s\": " << timeToFields <<
             ",\n  \"diagnostic_fp64_switch\": " << (forcePolish ? "true" : "false") <<
-            ",\n  \"solve_s\": " << solveSeconds <<
-            ",\n  \"export_s\": " << secondsSince(exportStart);
+            ",\n  \"solve_s\": " << solveSeconds;
+        if (fields) meta << ",\n  \"time_to_fields_s\": " << timeToFields
+                         << ",\n  \"time_to_export_s\": " << timeToExport
+                         << ",\n  \"export_s\": " << exportSeconds;
+        if (stableStop) meta << ",\n  \"stable_candidate_update\": " << stability.candidate
+                             << ",\n  \"stable_verified\": " << (stability.verified ? "true" : "false");
         if (updates >= checkEvery && std::isfinite(closure + exchange + drift)) {
             meta << ",\n  \"closure_rms\": " << closure << ",\n  \"exchange_rms\": " << exchange <<
                 ",\n  \"drift_rms\": " << drift;
@@ -780,11 +801,17 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (restoredAt) {
             meta << ",\n  \"checkpoint_restored_update\": " << restoredAt
                  << ",\n  \"checkpoint_replay_evals\": " << replayEvaluations
-                 << ",\n  \"checkpoint_cold_equivalent_s\": " << elapsedPrefix + timeToFields;
+                 << ",\n  \"checkpoint_cold_equivalent_s\": " << elapsedPrefix +
+                    (fields ? timeToFields : secondsSince(processStart));
         }
         meta << "\n}\n";
         meta.close();
-        std::filesystem::rename(temporary, out / "solver.json");
+        std::filesystem::rename(temporary, directory / "solver.json");
+    };
+    const auto stableEvent = [&](const char* event, int candidate) {
+        const double seconds = secondsSince(processStart);
+        stableEvents << event << ',' << updates << ',' << candidate << ',' << box.densityEvaluations
+                     << ',' << seconds << ',' << elapsedPrefix + seconds << '\n' << std::flush;
     };
     for (int step = updates; step < nsteps; ++step) {
         const bool timed = stepTiming.contains(step + 1);
@@ -855,7 +882,28 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                 meanA << ',' << meanB << ',' << sums.minFraction << ',' <<
                 sums.fieldImag << ',' << sums.densityImag << ',' << pass << '\n' << std::flush;
             if (compositionTrace) compositionTrace->record(box, model, updates, sums.weight, pass);
-            if (registeredTrace) registeredTrace->record(box, model, updates, pass);
+            if (registeredTrace) {
+                const auto lags = registeredTrace->record(box, model, updates, pass);
+                if (stableStop && !imaginaryAlarm) {
+                    const bool fp64 = observedBondsInDouble(box);
+                    if (fp64 && converged && !firstPass) {
+                        firstPass = updates;
+                        stableEvent("native_pair", 0);
+                        tailTrace = openOutput(out / "diagnostic-observer.csv");
+                        tailTrace << observerHeader;
+                    }
+                    const int previous = stability.candidate;
+                    if (const char* event = stability.record(updates, fp64 && pass, fp64 && converged, lags)) {
+                        stableEvent(event, previous ? previous : stability.candidate);
+                        if (!previous) {
+                            const Path target = out / ("candidate-u" + std::to_string(updates));
+                            std::filesystem::create_directory(target);
+                            exportResult(target);
+                            stableEvent("candidate_exported", stability.candidate);
+                        }
+                    }
+                }
+            }
             lastA = a.d_density;
             lastB = b.d_density;
             scftRaceStage(observedBondsInDouble(box) ? "fp64_check" : "initial_precision_check",
@@ -888,15 +936,15 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             if (pause) break;
         }
         if (closureTargetMet) break;
-        if (!firstPass && ((stopAtNative && native) || (!stopAtNative && converged))) {
+        if (!stableStop && !firstPass && ((stopAtNative && native) || (!stopAtNative && converged))) {
             if (!tailUpdates) break;
             firstPass = updates;
-            exportResult();
+            exportResult(out);
             writeDensitySnapshot(out / "first-pass", box, model, updates, closure, exchange, drift, mixer.get());
             tailTrace = openOutput(out / "diagnostic-observer.csv");
             tailTrace << observerHeader;
             if (phaseTrace) phaseTrace->markEndpoint(updates);
-        } else if (firstPass && (updates == firstPass + 50 || updates == firstPass + 100 || updates == firstPass + 200 ||
+        } else if (!stableStop && firstPass && (updates == firstPass + 50 || updates == firstPass + 100 || updates == firstPass + 200 ||
                                  updates == firstPass + tailUpdates)) {
             writeDensitySnapshot(out / ("plus-" + std::to_string(updates - firstPass)), box, model,
                                  updates, closure, exchange, drift, mixer.get());
@@ -908,7 +956,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             publishCheckpoint(checkpointPath);
             if (pause) break;
         }
-        if (budgetReached || (firstPass && updates == firstPass + tailUpdates)) break;
+        if (budgetReached || stability.verified || (!stableStop && firstPass && updates == firstPass + tailUpdates)) break;
         if (updates % checkEvery == 0 && nextMilestone && secondsSince(processStart) >= nextMilestone) {
             writeDensitySnapshot(out / "milestones" / std::to_string(nextMilestone), box, model,
                                  updates, closure, exchange, drift);
@@ -917,10 +965,10 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         ++box.totSteps;
     }
     stepTiming.exportTo(out / "update-events.csv");
-    if (!firstPass || (restoredAt && restoredAt >= firstPass)) {
-        exportResult();
+    if (stableStop || !firstPass || (restoredAt && restoredAt >= firstPass)) {
+        exportResult(out, !stability.verified);
     }
-    if (firstPass) {
+    if (!stableStop && firstPass) {
         auto tail = openOutput(out / "diagnostic-tail.json");
         tail << "{\"first_pass_update\":" << firstPass << ",\"last_update\":" << updates
              << ",\"field_evals\":" << box.densityEvaluations << ",\"requested_tail_updates\":" << tailUpdates

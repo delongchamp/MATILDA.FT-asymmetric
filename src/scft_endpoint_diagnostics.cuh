@@ -175,12 +175,13 @@ public:
         stream << "updates,from_update,seconds,field_evals,fp64,from_fp64,signed_mean,rms,relative,native_pass\n";
     }
 
-    void record(const FTS_Box& box, const BinaryModel& model, int update, bool pass) {
+    ScftCompositionLags record(const FTS_Box& box, const BinaryModel& model, int update, bool pass) {
         const int sites = box.M, check = update / checkEvery, slot = check % slots;
         const auto maps = residualMaps(box, model);
         auto* samples = thrust::raw_pointer_cast(history.data());
         const bool precision = observedBondsInDouble(box);
         const auto first = thrust::make_counting_iterator(0);
+        ScftCompositionLags measured;
         for (const int lag : {5, 10, 20}) {
             if (check <= lag) continue;
             const int previous = (check - lag) % slots;
@@ -190,15 +191,22 @@ public:
             const double mean = totals.exchange / totals.weight;
             const double std = std::sqrt(std::max(0.0, totals.driftA / totals.weight - mean * mean));
             const double rms = std::sqrt(totals.pressure / totals.weight);
+            const double relative = rms / std::max(0.1, std);
+            if (precision && fp64[previous]) {
+                if (lag == 5) measured.d50 = rms;
+                if (lag == 10) measured.d100 = relative;
+                if (lag == 20) measured.d200 = relative;
+            }
             stream << update << ',' << updates[previous] << ',' << secondsSince(processStart) << ','
                    << box.densityEvaluations << ',' << precision << ',' << fp64[previous] << ','
-                   << totals.driftB / totals.weight << ',' << rms << ',' << rms / std::max(0.1, std)
+                   << totals.driftB / totals.weight << ',' << rms << ',' << relative
                    << ',' << pass << '\n' << std::flush;
         }
         saveComposition<<<(sites + mixThreads - 1) / mixThreads, mixThreads>>>(
             maps, sites, samples + size_t(slot) * sites);
         updates[slot] = update;
         fp64[slot] = precision;
+        return measured;
     }
 
     void checkpoint(CheckpointIO& io) {
