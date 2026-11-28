@@ -149,6 +149,64 @@ public:
     }
 };
 
+struct RegisteredCompositionAt {
+    PhysicalResidual maps;
+    const double* previous;
+
+    __device__ Sums operator()(int i) const {
+        const double mask = maps.mask ? maps.mask[i].real() * maps.densityScale : 0.0;
+        const double weight = fmin(fmax(1.0 - mask, 0.0), 1.0);
+        if (weight < 0.1) return {};
+        const double before = previous[i], delta = localComposition(maps, i) - before;
+        return {weight, weight * delta * delta, weight * before, weight * before * before, weight * delta};
+    }
+};
+
+class RegisteredCompositionTrace {
+    static constexpr int slots = 21;
+    thrust::device_vector<double> history;
+    std::array<int, slots> updates{};
+    std::array<bool, slots> fp64{};
+    std::ofstream stream;
+
+public:
+    RegisteredCompositionTrace(const Path& out, int sites)
+        : history(size_t(slots) * sites), stream(openOutput(out / "registered-composition.csv")) {
+        stream << "updates,from_update,seconds,field_evals,fp64,from_fp64,signed_mean,rms,relative,native_pass\n";
+    }
+
+    void record(const FTS_Box& box, const BinaryModel& model, int update, bool pass) {
+        const int sites = box.M, check = update / checkEvery, slot = check % slots;
+        const auto maps = residualMaps(box, model);
+        auto* samples = thrust::raw_pointer_cast(history.data());
+        const bool precision = observedBondsInDouble(box);
+        const auto first = thrust::make_counting_iterator(0);
+        for (const int lag : {5, 10, 20}) {
+            if (check <= lag) continue;
+            const int previous = (check - lag) % slots;
+            if (updates[previous] != update - lag * checkEvery) continue;
+            const auto totals = thrust::transform_reduce(thrust::device, first, first + sites,
+                RegisteredCompositionAt{maps, samples + size_t(previous) * sites}, Sums{}, AddSums{});
+            const double mean = totals.exchange / totals.weight;
+            const double std = std::sqrt(std::max(0.0, totals.driftA / totals.weight - mean * mean));
+            const double rms = std::sqrt(totals.pressure / totals.weight);
+            stream << update << ',' << updates[previous] << ',' << secondsSince(processStart) << ','
+                   << box.densityEvaluations << ',' << precision << ',' << fp64[previous] << ','
+                   << totals.driftB / totals.weight << ',' << rms << ',' << rms / std::max(0.1, std)
+                   << ',' << pass << '\n' << std::flush;
+        }
+        saveComposition<<<(sites + mixThreads - 1) / mixThreads, mixThreads>>>(
+            maps, sites, samples + size_t(slot) * sites);
+        updates[slot] = update;
+        fp64[slot] = precision;
+    }
+
+    void checkpoint(CheckpointIO& io) {
+        io.values(updates, fp64);
+        io.device(history);
+    }
+};
+
 int observeInteger(const char* name) {
     const char* setting = std::getenv(name);
     if (!setting) return 0;

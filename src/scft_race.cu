@@ -502,6 +502,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     }
     const bool prepare = std::getenv("SCFT_MATILDA_PREPARE_STAGE") != nullptr;
     const bool saveAux = std::getenv("SCFT_MATILDA_AUX_SAVE") != nullptr;
+    if (std::getenv("SCFT_MATILDA_EXPORT_INITIAL_FORCE")) exportFullForces(box, model, out / "initial-force");
     const auto& a = box.Species[model.a];
     const auto& b = box.Species[model.b];
     const auto* particle = model.np >= 0 ? &box.Species[model.np] : nullptr;
@@ -529,6 +530,19 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
               << (mixer ? std::to_string(mixer->history) : "EMPC") << std::endl;
     if (requireMixer && !mixer) {
         throw std::runtime_error("Required Anderson controller did not resolve");
+    }
+    if (const char* shift = std::getenv("SCFT_MATILDA_FORCE_SHIFT")) {
+        if (!prepare || !mixer || fieldCoordinates() != FieldCoordinates::Full ||
+            mixer->method != ResearchMethod::Direct || !observedBondsInDouble(box) ||
+            restorePath || checkpointPath || nsteps > 16)
+            throw std::runtime_error("A raw force shift requires a bounded full-coordinate FP64 preparatory solve");
+        mixer->forceShift.resize(size_t(3) * box.M);
+        DeviceField field(box.M);
+        for (size_t c = 0; c < auxiliaryNames.size(); ++c) {
+            readFrozenField(Path(shift) / (std::string(auxiliaryNames[c]) + ".raw"), field, true);
+            thrust::copy(field.begin(), field.end(), mixer->forceShift.begin() + c * box.M);
+        }
+        mixer->resetFromCurrentState();
     }
     scftRaceStage("controller_ready", 0, box.densityEvaluations);
     const char* precisionMode = std::getenv("SCFT_MATILDA_FP32_BOND");
@@ -576,6 +590,9 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         }
         compositionTrace = std::make_unique<CompositionLagTrace>(out, box.M, compositionLag);
     }
+    std::unique_ptr<RegisteredCompositionTrace> registeredTrace;
+    if (std::getenv("SCFT_MATILDA_LONG_LAGS"))
+        registeredTrace = std::make_unique<RegisteredCompositionTrace>(out, box.M);
     std::unique_ptr<Tier2ResidualTrace> residualTrace;
     if (mixer && std::getenv("SCFT_MATILDA_RESIDUAL_TRACE")) {
         residualTrace = std::make_unique<Tier2ResidualTrace>(out, box.M, timeBudget, nsteps);
@@ -620,6 +637,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         io.device(lastA);
         io.device(lastB);
         if (compositionTrace) compositionTrace->checkpoint(io);
+        if (registeredTrace) registeredTrace->checkpoint(io);
         if (phaseTrace) phaseTrace->checkpoint(io);
         if (residualTrace) residualTrace->checkpoint(io);
         if (auto* gmres = dynamic_cast<GmresExperiment*>(intervention.get())) gmres->checkpoint(io);
@@ -807,6 +825,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                 meanA << ',' << meanB << ',' << sums.minFraction << ',' <<
                 sums.fieldImag << ',' << sums.densityImag << ',' << pass << '\n' << std::flush;
             if (compositionTrace) compositionTrace->record(box, model, updates, sums.weight, pass);
+            if (registeredTrace) registeredTrace->record(box, model, updates, pass);
             lastA = a.d_density;
             lastB = b.d_density;
             scftRaceStage(observedBondsInDouble(box) ? "fp64_check" : "initial_precision_check",

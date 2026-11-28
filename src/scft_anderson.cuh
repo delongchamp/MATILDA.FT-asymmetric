@@ -157,6 +157,13 @@ __global__ void addFloryPlusToPressure(Complex* pressure, const Complex* plus, i
     if (i < sites) pressure[i] += plus[i];
 }
 
+__global__ void shiftMixResidual(MixFields fields, Complex* residual, const Complex* shift, int sites) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= sites) return;
+    for (int c = 0; c < 3; ++c)
+        residual[c * sites + i] += fields.timestep[c] * shift[c * sites + i];
+}
+
 __device__ Complex residualColumn(const Complex* r, int width, int i, MixWindow window, int column) {
     if (column == window.history) return r[window.slot[column] * width + i];
     return r[window.slot[column + 1] * width + i] - r[window.slot[column] * width + i];
@@ -297,6 +304,7 @@ struct AndersonMixer {
     const int channels, particleSpecies;
     DeviceField x, r;
     DeviceField rawResidual;
+    DeviceField forceShift;
     thrust::device_vector<double> partials;
     const ResearchMethod method;
     const PressurePhase pressurePhase;
@@ -541,6 +549,9 @@ struct AndersonMixer {
                                                          thrust::raw_pointer_cast(rawResidual.data()));
         } else {
             captureMixState<<<blocks(), mixThreads>>>(fields(), box.M, state, residual);
+            if (!forceShift.empty())
+                shiftMixResidual<<<blocks(), mixThreads>>>(
+                    fields(), residual, thrust::raw_pointer_cast(forceShift.data()), box.M);
         }
     }
 
