@@ -348,6 +348,7 @@ void exportFullForces(FTS_Box& box, const BinaryModel& model, const Path& dir) {
     auto metadata = openOutput(dir / "force.json");
     metadata << "{\"C\":" << box.C << ",\"Nr\":" << box.Nr << ",\"chiN\":" << model.chi
              << ",\"fraction_a\":" << model.fractionA << ",\"fraction_b\":" << model.fractionB
+             << ",\"timesteps\":[" << pressure->delt << ',' << flory->deltPlus << ',' << flory->deltMinus << ']'
              << ",\"density_evals\":" << box.densityEvaluations << ",\"seconds\":" << secondsSince(processStart)
              << ",\"fp64\":" << (observedBondsInDouble(box) ? "true" : "false") << "}\n";
 }
