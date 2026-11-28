@@ -488,18 +488,25 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     const char* restorePath = std::getenv("SCFT_MATILDA_CHECKPOINT_RESTORE");
     const char* checkpointPath = std::getenv("SCFT_MATILDA_CHECKPOINT_SAVE");
     const int checkpointAt = observeInteger("SCFT_MATILDA_CHECKPOINT_AT");
+    const int checkpointSeconds = observeInteger("SCFT_MATILDA_CHECKPOINT_SECONDS");
     const bool pause = std::getenv("SCFT_MATILDA_CHECKPOINT_STOP") != nullptr;
-    if (bool(checkpointPath) != bool(checkpointAt) || (pause && !checkpointPath) ||
-        checkpointAt > nsteps)
-        throw std::runtime_error("Supply a checkpoint path and one accepted update in the run");
+    if (bool(checkpointPath) != bool(checkpointAt || checkpointSeconds) || (pause && !checkpointPath) ||
+        (checkpointAt && checkpointSeconds) || checkpointAt > nsteps)
+        throw std::runtime_error("Supply a checkpoint path and either one accepted update or a time in seconds");
     if (const char* input = std::getenv("SCFT_MATILDA_AUX_INPUT")) {
         if (stopAtNative) throw std::runtime_error("An auxiliary transfer requires the observed solver");
         targetInput(box, input);
     }
     if (fieldCoordinates() != FieldCoordinates::Full) {
-        if (stopAtNative || restorePath || checkpointPath)
-            throw std::runtime_error("Binary solve uses the observed native restart path and fresh full fields");
+        if (stopAtNative) throw std::runtime_error("Binary solve requires the observed native restart path");
         projectBinaryState(box, model);
+    }
+    double imaginaryAlarmLimit = 0.0;
+    if (const char* option = std::getenv("SCFT_MATILDA_DENSITY_IMAGINARY_ALARM")) {
+        char* end = nullptr;
+        imaginaryAlarmLimit = std::strtod(option, &end);
+        if (end == option || *end || !std::isfinite(imaginaryAlarmLimit) || imaginaryAlarmLimit <= 0.0)
+            throw std::runtime_error("The physical-density imaginary alarm needs a positive finite limit");
     }
     const bool prepare = std::getenv("SCFT_MATILDA_PREPARE_STAGE") != nullptr;
     const bool stopAtClosure = std::getenv("SCFT_MATILDA_STOP_ON_CLOSURE") != nullptr;
@@ -522,6 +529,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     double closure = 0.0, exchange = 0.0, drift = 0.0;
     bool converged = false;
     bool closureTargetMet = false;
+    bool imaginaryAlarm = false;
     const auto solveStart = Clock::now();
     const char* requested = std::getenv("SCFT_MATILDA_ANDERSON");
     const bool requireMixer = std::getenv("SCFT_MATILDA_REQUIRE_ANDERSON") != nullptr;
@@ -690,6 +698,15 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         }
         scftRaceStage("checkpoint_restored", updates, box.densityEvaluations);
     }
+    const auto publishCheckpoint = [&](const Path& path) {
+        const auto temporary = path.string() + ".partial";
+        CheckpointIO io(temporary, true);
+        transfer(io);
+        io.finish();
+        std::filesystem::rename(temporary, path);
+        scftRaceStage("checkpoint_published", updates, box.densityEvaluations);
+    };
+    bool savedTimedCheckpoint = false;
     const auto exportResult = [&] {
         const auto result = cudaDeviceSynchronize();
         if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
@@ -755,6 +772,8 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (polishUpdate) meta << ",\n  \"fp64_bond_from_update\": " << polishUpdate;
         if (forcedReset) meta << ",\n  \"diagnostic_history_reset_at\": " << forcedReset;
         if (timeBudget) meta << ",\n  \"observe_budget_s\": " << timeBudget;
+        if (imaginaryAlarmLimit)
+            meta << ",\n  \"density_imaginary_alarm\": " << (imaginaryAlarm ? "true" : "false");
         if (stopAtClosure)
             meta << ",\n  \"closure_target_met\": " << (closureTargetMet ? "true" : "false");
         if (budgetReached) meta << ",\n  \"budget_reached\": true";
@@ -829,6 +848,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             passing = pass ? passing + 1 : 0;
             converged = passing >= 2;
             closureTargetMet = stopAtClosure && observedBondsInDouble(box) && closure <= maximumClosure;
+            imaginaryAlarm = imaginaryAlarmLimit && sums.densityImag > imaginaryAlarmLimit;
             auto& observer = firstPass ? tailTrace : trace;
             observer << updates << ',' << box.densityEvaluations << ',' <<
                 closure << ',' << exchange << ',' << drift << ',' << loadingError << ',' <<
@@ -855,6 +875,18 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (updates % checkEvery == 0 && timeBudget && secondsSince(processStart) >= timeBudget) {
             budgetReached = true;
         }
+        if (imaginaryAlarm) {
+            scftRaceStage("density_imaginary_alarm", updates, box.densityEvaluations);
+            if (checkpointPath) publishCheckpoint(out / "imaginary-alarm.checkpoint");
+            exportFullForces(box, model, out / "imaginary-alarm");
+            break;
+        }
+        if (checkpointSeconds && !savedTimedCheckpoint && updates % checkEvery == 0 &&
+            secondsSince(processStart) >= checkpointSeconds) {
+            publishCheckpoint(checkpointPath);
+            savedTimedCheckpoint = true;
+            if (pause) break;
+        }
         if (closureTargetMet) break;
         if (!firstPass && ((stopAtNative && native) || (!stopAtNative && converged))) {
             if (!tailUpdates) break;
@@ -873,13 +905,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             writeDensitySnapshot(out / "validation" / std::to_string(updates), box, model,
                                  updates, closure, exchange, drift, mixer.get());
         if (updates == checkpointAt) {
-            const Path path(checkpointPath);
-            const auto temporary = path.string() + ".partial";
-            CheckpointIO io(temporary, true);
-            transfer(io);
-            io.finish();
-            std::filesystem::rename(temporary, path);
-            scftRaceStage("checkpoint_published", updates, box.densityEvaluations);
+            publishCheckpoint(checkpointPath);
             if (pause) break;
         }
         if (budgetReached || (firstPass && updates == firstPass + tailUpdates)) break;
