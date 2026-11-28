@@ -503,6 +503,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     }
     const bool prepare = std::getenv("SCFT_MATILDA_PREPARE_STAGE") != nullptr;
     const bool saveAux = std::getenv("SCFT_MATILDA_AUX_SAVE") != nullptr;
+    const bool validationSnapshots = std::getenv("SCFT_MATILDA_VALIDATION_SNAPSHOTS") != nullptr;
     if (std::getenv("SCFT_MATILDA_EXPORT_INITIAL_FORCE")) exportFullForces(box, model, out / "initial-force");
     const auto& a = box.Species[model.a];
     const auto& b = box.Species[model.b];
@@ -854,11 +855,14 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             tailTrace = openOutput(out / "diagnostic-observer.csv");
             tailTrace << observerHeader;
             if (phaseTrace) phaseTrace->markEndpoint(updates);
-        } else if (firstPass && (updates == firstPass + 50 || updates == firstPass + 200 ||
+        } else if (firstPass && (updates == firstPass + 50 || updates == firstPass + 100 || updates == firstPass + 200 ||
                                  updates == firstPass + tailUpdates)) {
             writeDensitySnapshot(out / ("plus-" + std::to_string(updates - firstPass)), box, model,
                                  updates, closure, exchange, drift, mixer.get());
         }
+        if (validationSnapshots && (updates == 20 || updates == 50 || updates == 100))
+            writeDensitySnapshot(out / "validation" / std::to_string(updates), box, model,
+                                 updates, closure, exchange, drift, mixer.get());
         if (updates == checkpointAt) {
             const Path path(checkpointPath);
             const auto temporary = path.string() + ".partial";
