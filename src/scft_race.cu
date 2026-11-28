@@ -470,7 +470,8 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     std::unique_ptr<MixIntervention> intervention;
     if (mixer && mixer->trial >= MixTrial::Rpm1) {
         intervention = std::make_unique<SubspaceExperiment>(model, *mixer, out);
-    } else if (mixer && mixer->method == ResearchMethod::GMRES) {
+    } else if (mixer && (mixer->method == ResearchMethod::GMRES ||
+                        std::getenv("SCFT_MATILDA_GMRES_FP64"))) {
         intervention = std::make_unique<GmresExperiment>(model, *mixer);
     }
     int polishUpdate = 0;
@@ -569,7 +570,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             if (mixer->cacheGram || mixer->cadenceGram) meta << ",\n  \"anderson_gram_reused_entries\": " << mixer->reusedGramEntries;
             if (mixer->cadenceGram || mixer->tiledGram)
                 meta << ",\n  \"anderson_gram_computed_entries\": " << mixer->computedGramEntries;
-            if (mixer->method != ResearchMethod::Direct) {
+            if (mixer->method != ResearchMethod::Direct || intervention) {
                 meta << ",\n  \"research_attempts\": " << mixer->researchAttempts
                      << ",\n  \"research_accepted\": " << mixer->researchAccepted
                      << ",\n  \"research_extra_evals\": " << mixer->researchExtraEvals;

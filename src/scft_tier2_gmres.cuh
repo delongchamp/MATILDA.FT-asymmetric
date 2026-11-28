@@ -48,11 +48,22 @@ class GmresExperiment final : public MixIntervention {
     const int sites, width, blocks, vectorBlocks, first;
     const bool diagnostic = std::getenv("SCFT_MATILDA_RESIDUAL_TRACE") != nullptr;
     const bool reuseCorrection = std::getenv("SCFT_MATILDA_GMRES_REUSE_CORRECTION") != nullptr;
+    const bool fp64Only = std::getenv("SCFT_MATILDA_GMRES_FP64") != nullptr;
     std::array<DeviceField, 3> basis;
     DeviceField raw, work, correction, half;
     std::array<double, 8> stepNorms{};
-    int stepCount = 0;
+    int stepCount = 0, attempts = 0;
     bool fp64;
+    std::ofstream electiveTrace;
+
+    void allocateTrial() {
+        if (!raw.empty()) return;
+        raw.resize(width);
+        if (work.empty()) work.resize(width);
+        if (!reuseCorrection) correction.resize(width);
+        for (auto& values : basis) values.resize(width);
+        if (diagnostic) half.resize(width);
+    }
 
     void syncPrecision(AndersonMixer& mix) {
         const bool current = observedBondsInDouble(mix.box);
@@ -105,23 +116,34 @@ public:
           vectorBlocks((width + mixThreads - 1) / mixThreads),
           first(std::getenv("SCFT_MATILDA_GMRES_FIRST_AT")
                 ? observeInteger("SCFT_MATILDA_GMRES_FIRST_AT") : 80),
-          raw(width), work(width), correction(reuseCorrection ? 0 : width), fp64(observedBondsInDouble(mix.box)) {
+          fp64(observedBondsInDouble(mix.box)) {
         if (first < 10 || first % 2) throw std::runtime_error("GMRES first attempt requires a scheduled plain update");
-        for (auto& v : basis) v.resize(width);
-        if (diagnostic) half.resize(width);
+        if (fp64Only) {
+            electiveTrace = openOutput(Path(std::getenv("SCFT_RUN_DIR")) / "gmres-events.csv");
+            electiveTrace << "update,seconds,accepted,extra_evals,detail\n";
+        } else {
+            allocateTrial();
+        }
         std::cout << "SCFT GMRES correction buffer " << (reuseCorrection ? "shared" : "separate") << std::endl;
     }
 
     bool attempt(AndersonMixer& mix, MixWindow window, int update, int next) override {
         if (window.history || update < first || (update - first) % 160) return false;
         syncPrecision(mix);
+        if (fp64Only && !fp64) return false;
         const double radius = cap();
         const auto begin = mix.box.densityEvaluations;
+        const bool firstProbe = attempts++ == 0;
         const auto finish = [&](bool accepted, const std::string& detail) {
-            mix.researchEvent(update, "gmres3", accepted, int(mix.box.densityEvaluations - begin), detail);
+            const auto spent = int(mix.box.densityEvaluations - begin);
+            mix.researchEvent(update, "gmres3", accepted, spent, detail);
+            if (electiveTrace.is_open())
+                electiveTrace << update << ',' << secondsSince(processStart) << ',' << accepted << ','
+                              << spent << ',' << detail << '\n' << std::flush;
             return accepted;
         };
         if (!(radius > 0)) return finish(false, "no_recent_step_norms");
+        allocateTrial();
 
         const auto* base = deviceData(mix.x) + size_t(mix.head) * width;
         storeRaw<<<blocks, mixThreads>>>(mix.fields(), sites, mixData(raw));
@@ -139,7 +161,7 @@ public:
         double maxOrtho = 0, halfError = 0;
         for (int j = 0; j < 3; ++j) {
             probe(mix, base, epsilon, j, work);
-            if (diagnostic && mix.researchAttempts == 0) {
+            if (diagnostic && firstProbe) {
                 probe(mix, base, epsilon / 2, j, half);
                 const auto p = reduceLag(width, MixLagAt{deviceData(work), deviceData(half), sites});
                 halfError = std::max(halfError, std::sqrt(std::max(0.0, p.current + p.past - 2 * p.dot) /
@@ -183,7 +205,7 @@ public:
         const double after = normalizedPhysicalSquare(proposal, model, sites);
         const bool accepted = rawAfter < mix.norm && std::isfinite(after) && after <= physical &&
             validProbeState(proposal, model, sites);
-        if (diagnostic && mix.researchAttempts == 0 && validProbeState(proposal, model, sites)) {
+        if (diagnostic && firstProbe && validProbeState(proposal, model, sites)) {
             exportTrial(mix, update, proposal, accepted);
         }
         if (accepted) mix.capture(next);
@@ -198,6 +220,8 @@ public:
 
     void committed(AndersonMixer& mix, int next, bool corrected) override {
         syncPrecision(mix);
+        if (fp64Only && !fp64) return;
+        if (work.empty()) work.resize(width);
         if (corrected) stepCount = 0;
         const auto* base = deviceData(mix.x) + size_t(mix.head) * width;
         const auto* accepted = deviceData(mix.x) + size_t(next) * width;
