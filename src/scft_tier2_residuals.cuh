@@ -48,6 +48,11 @@ public:
                   "raw_rejected,rank_reset,closure_rms,exchange_rms,drift_10_rms,raw_norm,fit_norm\n";
     }
 
+    void checkpoint(CheckpointIO& io) {
+        io.values(epoch, generationStart, lateUpdate);
+        io.device(history);
+    }
+
     void record(const FTS_Box& box, const BinaryModel& model, AndersonMixer& mixer,
                 int update, MixStepOutcome mix, bool switched) {
         if (switched) {

@@ -32,6 +32,8 @@
 #include <stdexcept>
 #include <string_view>
 #include <vector>
+#include <type_traits>
+#include <unistd.h>
 
 void die(const char*);
 
@@ -222,6 +224,7 @@ const Complex* deviceData(const DeviceField& field) {
 
 #include "scft_mix_diagnostics.cuh"
 #include "scft_subspace.cuh"
+#include "scft_checkpoint.cuh"
 #include "scft_endpoint_diagnostics.cuh"
 #include "scft_tier2_residuals.cuh"
 #include "scft_tier2_gmres.cuh"
@@ -419,6 +422,13 @@ void runMask(FTS_Box& box, const Path& out) {
 void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int nsteps,
                  bool stopAtNative) {
     writeTier2Clock(out);
+    const char* restorePath = std::getenv("SCFT_MATILDA_CHECKPOINT_RESTORE");
+    const char* checkpointPath = std::getenv("SCFT_MATILDA_CHECKPOINT_SAVE");
+    const int checkpointAt = observeInteger("SCFT_MATILDA_CHECKPOINT_AT");
+    const bool pause = std::getenv("SCFT_MATILDA_CHECKPOINT_STOP") != nullptr;
+    if (bool(checkpointPath) != bool(checkpointAt) || (pause && !checkpointPath) ||
+        checkpointAt > nsteps)
+        throw std::runtime_error("Supply a checkpoint path and one accepted update in the run");
     if (const char* input = std::getenv("SCFT_MATILDA_AUX_INPUT")) {
         if (stopAtNative) throw std::runtime_error("An auxiliary transfer requires the observed solver");
         targetInput(box, input);
@@ -521,6 +531,73 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     ScftProfileWindow stepTiming(profileFirst, profileCount);
     int firstPass = 0;
     bool budgetReached = false;
+    int restoredAt = 0;
+    size_t replayEvaluations = 0;
+    double elapsedPrefix = 0.0;
+    if ((checkpointPath || restorePath) &&
+        (!mixer || lagTrace || mixer->trial >= MixTrial::Rpm1 || prepare))
+        throw std::runtime_error("Checkpoint requires a deterministic Anderson target controller");
+    const auto transfer = [&](CheckpointIO& io) {
+        io.require("MATILDA_OBSERVED_CHECKPOINT_1");
+        io.require(checkpointIdentity(box));
+        checkMixCuda(cudaDeviceSynchronize());
+        int boxSteps = box.totSteps + 1;
+        size_t evaluations = box.densityEvaluations;
+        io.values(updates, nativeStop, passing, polishUpdate, nextMilestone, firstPass, converged,
+                  closure, exchange, drift, boxSteps, evaluations, box.fullPrecisionBonds, box.Heff, box.Hold);
+        io.host(box.oldValues);
+        if (updates < 1 || updates > nsteps || boxSteps != updates || evaluations < size_t(updates))
+            throw std::runtime_error("Invalid accepted update in native checkpoint");
+        for (auto* field : nativeAuxiliaryFields(box)) io.device(*field);
+        transferMixerCheckpoint(io, *mixer);
+        io.device(lastA);
+        io.device(lastB);
+        if (compositionTrace) compositionTrace->checkpoint(io);
+        if (phaseTrace) phaseTrace->checkpoint(io);
+        if (residualTrace) residualTrace->checkpoint(io);
+        if (auto* gmres = dynamic_cast<GmresExperiment*>(intervention.get())) gmres->checkpoint(io);
+        if (!io.saving()) {
+            box.totSteps = boxSteps;
+            box.rebuildRaceDensities(true);
+            replayEvaluations += box.densityEvaluations;
+            box.densityEvaluations = evaluations;
+            mixer->pressure.computeForce();
+            mixer->flory.computeForce();
+        }
+        for (const auto& species : box.Species) {
+            for (const auto* field : {&species.d_w, &species.d_density}) {
+                const auto actual = checkpointDigest(*field);
+                auto expected = actual;
+                io.values(expected);
+                if (expected != actual) throw std::runtime_error("Checkpoint density or potential rebuild differs");
+            }
+        }
+        for (const auto* molecule : box.Molecs) {
+            std::array<double, 2> expected{molecule->Q.real(), molecule->Q.imag()};
+            io.values(expected);
+            if (expected[0] != molecule->Q.real() || expected[1] != molecule->Q.imag())
+                throw std::runtime_error("Checkpoint partition rebuild differs");
+        }
+        auto paidRestart = replayEvaluations;
+        // Each restore rebuild is paid separately from the trajectory's original ordinal.
+        if (!io.saving()) paidRestart = 0;
+        io.values(paidRestart);
+        if (!io.saving()) replayEvaluations += paidRestart;
+        auto coldSeconds = elapsedPrefix + secondsSince(processStart);
+        io.values(coldSeconds);
+        if (!io.saving()) elapsedPrefix = coldSeconds;
+    };
+    if (restorePath) {
+        CheckpointIO io(restorePath, false);
+        transfer(io);
+        io.finish();
+        restoredAt = updates;
+        if (firstPass) {
+            tailTrace = openOutput(out / "diagnostic-observer.csv");
+            tailTrace << observerHeader;
+        }
+        scftRaceStage("checkpoint_restored", updates, box.densityEvaluations);
+    }
     const auto exportResult = [&] {
         const auto result = cudaDeviceSynchronize();
         if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
@@ -586,11 +663,16 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (forcedReset) meta << ",\n  \"diagnostic_history_reset_at\": " << forcedReset;
         if (timeBudget) meta << ",\n  \"observe_budget_s\": " << timeBudget;
         if (budgetReached) meta << ",\n  \"budget_reached\": true";
+        if (restoredAt) {
+            meta << ",\n  \"checkpoint_restored_update\": " << restoredAt
+                 << ",\n  \"checkpoint_replay_evals\": " << replayEvaluations
+                 << ",\n  \"checkpoint_cold_equivalent_s\": " << elapsedPrefix + timeToFields;
+        }
         meta << "\n}\n";
         meta.close();
         std::filesystem::rename(temporary, out / "solver.json");
     };
-    for (int step = 0; step < nsteps; ++step) {
+    for (int step = updates; step < nsteps; ++step) {
         const bool timed = stepTiming.contains(step + 1);
         if (timed) stepTiming.begin(step + 1);
         ScftProfileRange updateRange("accepted update");
@@ -689,6 +771,16 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             writeDensitySnapshot(out / ("plus-" + std::to_string(updates - firstPass)), box, model,
                                  updates, closure, exchange, drift, mixer.get());
         }
+        if (updates == checkpointAt) {
+            const Path path(checkpointPath);
+            const auto temporary = path.string() + ".partial";
+            CheckpointIO io(temporary, true);
+            transfer(io);
+            io.finish();
+            std::filesystem::rename(temporary, path);
+            scftRaceStage("checkpoint_published", updates, box.densityEvaluations);
+            if (pause) break;
+        }
         if (budgetReached || (firstPass && updates == firstPass + tailUpdates)) break;
         if (updates % checkEvery == 0 && nextMilestone && secondsSince(processStart) >= nextMilestone) {
             writeDensitySnapshot(out / "milestones" / std::to_string(nextMilestone), box, model,
@@ -698,9 +790,10 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         ++box.totSteps;
     }
     stepTiming.exportTo(out / "update-events.csv");
-    if (!firstPass) {
+    if (!firstPass || (restoredAt && restoredAt >= firstPass)) {
         exportResult();
-    } else {
+    }
+    if (firstPass) {
         auto tail = openOutput(out / "diagnostic-tail.json");
         tail << "{\"first_pass_update\":" << firstPass << ",\"last_update\":" << updates
              << ",\"field_evals\":" << box.densityEvaluations << ",\"requested_tail_updates\":" << tailUpdates

@@ -127,6 +127,10 @@ public:
         std::cout << "SCFT GMRES correction buffer " << (reuseCorrection ? "shared" : "separate") << std::endl;
     }
 
+    void checkpoint(CheckpointIO& io) {
+        io.values(stepNorms, stepCount, attempts, fp64);
+    }
+
     bool attempt(AndersonMixer& mix, MixWindow window, int update, int next) override {
         if (window.history || update < first || (update - first) % 160) return false;
         syncPrecision(mix);

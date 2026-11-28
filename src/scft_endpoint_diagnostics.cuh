@@ -79,6 +79,11 @@ public:
         }
         stream.flush();
     }
+
+    void checkpoint(CheckpointIO& io) {
+        io.values(before, endpoint);
+        io.device(history);
+    }
 };
 
 __device__ double localComposition(const PhysicalResidual& maps, int i) {
@@ -115,6 +120,15 @@ public:
         : lagChecks(lag / checkEvery), history(size_t(lagChecks) * sites), fp64History(lagChecks),
           stream(openOutput(out / "composition-lag.csv")) {
         stream << "updates,from_update,fp64,from_fp64,pore_composition_rms,native_check_pass\n";
+    }
+
+    void checkpoint(CheckpointIO& io) {
+        io.device(history);
+        for (int i = 0; i < lagChecks; ++i) {
+            bool precision = fp64History[i];
+            io.values(precision);
+            fp64History[i] = precision;
+        }
     }
 
     void record(const FTS_Box& box, const BinaryModel& model, int update, double poreWeight, bool pass) {
