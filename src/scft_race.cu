@@ -590,6 +590,10 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     const bool polish = precisionMode && std::string(precisionMode) == "polish" && !stopAtNative;
     const char* forcePolish = std::getenv("SCFT_MATILDA_DIAGNOSTIC_FP64_AT");
     const int forcedUpdate = forcePolish ? std::atoi(forcePolish) : 0;
+    const int residualFactor = observeInteger("SCFT_MATILDA_FP64_RESIDUAL_FACTOR");
+    if (residualFactor && (!polish || forcePolish))
+        throw std::runtime_error("Residual-triggered FP64 requires natural polish mode");
+    int nearEndpoint = 0;
     if (forcePolish && (!polish || forcedUpdate < checkEvery || forcedUpdate > nsteps ||
                         forcedUpdate % checkEvery || std::to_string(forcedUpdate) != forcePolish)) {
         throw std::runtime_error("Diagnostic FP64 handover requires polish at a common check");
@@ -726,6 +730,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         io.values(coldSeconds);
         if (!io.saving()) elapsedPrefix = coldSeconds;
         if (stableStop) io.values(stability.streak, stability.candidate, stability.verified);
+        if (residualFactor) io.values(nearEndpoint);
     };
     if (restorePath) {
         CheckpointIO io(restorePath, false);
@@ -768,6 +773,21 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             writePartitions(directory / "fixed.json", box);
             if (saveAux) writeAuxiliaries(box, directory / "auxiliary");
             timeToExport = secondsSince(processStart);
+            if (stableStop && directory != out) {
+                const auto imaginary = [&](const thrust::host_vector<Complex>& density) {
+                    double maximum = 0.0, square = 0.0;
+                    for (const auto& value : density) {
+                        const double component = std::abs(value.imag()) * scale;
+                        maximum = std::max(maximum, component);
+                        square += component * component;
+                    }
+                    return std::array<double, 2>{maximum, std::sqrt(square / density.size())};
+                };
+                const auto ps = imaginary(finalA), pmma = imaginary(finalB);
+                auto audit = openOutput(directory / "imaginary-audit.json");
+                audit << "{\"PS\":{\"max\":" << ps[0] << ",\"rms\":" << ps[1]
+                      << "},\"PMMA\":{\"max\":" << pmma[0] << ",\"rms\":" << pmma[1] << "}}\n";
+            }
             if (std::getenv("SCFT_MATILDA_EXPORT_RAW_FORCE"))
                 exportFullForces(box, model, directory / "raw-force");
             scftRaceStage("export_done", updates, box.densityEvaluations);
@@ -864,8 +884,14 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                 throw std::runtime_error("The observer found nonfinite fields or an empty pore");
             }
             closure = std::sqrt(sums.pressure / box.M);
+            if (residualFactor && !box.fullPrecisionBonds) {
+                const double currentExchange = std::sqrt(sums.exchange / sums.weight) / std::max(1.0, std::abs(model.chi));
+                const bool within = closure <= residualFactor * maximumClosure &&
+                                    currentExchange <= residualFactor * maximumExchange;
+                nearEndpoint = within ? nearEndpoint + 1 : 0;
+            }
             const bool startPolish = polish && !box.fullPrecisionBonds &&
-                (forcePolish ? updates == forcedUpdate : closure <= 0.004);
+                (forcePolish ? updates == forcedUpdate : closure <= 0.004 || nearEndpoint >= 2);
             if (startPolish) {
                 ScftProfileRange handoverRange("FP64 handover");
                 if (forcePolish) {
