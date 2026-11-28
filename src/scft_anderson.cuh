@@ -108,8 +108,8 @@ thrust::device_vector<double> pressureMultiplier(FTS_Box& box, const char* optio
     const double inverseSites = 1.0 / box.M;
     thrust::host_vector<double> multiplier(box.M, inverseSites);
     std::vector<double> wavevector(box.returnDimension());
-    for (int i = 1; i < box.M; ++i) {
-        const double bond = std::exp(-box.get_kD(i, wavevector.data()) / (box.Nr - 1.0));
+    const auto gain = [&](double squaredWave) {
+        const double bond = std::exp(-squaredWave / (box.Nr - 1.0));
         double response = 0.0;
         for (const auto* chain : chains) {
             const int sites = chain->Ntot;
@@ -120,8 +120,26 @@ thrust::device_vector<double> pressureMultiplier(FTS_Box& box, const char* optio
             }
             response += chain->phi * sum / sites;
         }
-        multiplier[i] = inverseSites * std::clamp(zeroResponse / response, 1.0, cap);
+        return std::clamp(zeroResponse / response, 1.0, cap);
+    };
+    scftRaceStage("pressure_symbol_begin", 0, box.densityEvaluations);
+    double saturated = std::numeric_limits<double>::infinity();
+    if (std::getenv("SCFT_MATILDA_PRESSURE_CLIPPED_SETUP") && gain(1024 * (box.Nr - 1.0)) == cap) {
+        // The response is a polynomial in exp(-k²/(Nr-1)) with nonnegative
+        // coefficients. Only skip modes beyond a point confirmed to clip.
+        double lower = 0;
+        saturated = 1024 * (box.Nr - 1.0);
+        for (int i = 0; i < 48; ++i) {
+            const double middle = (lower + saturated) * 0.5;
+            if (gain(middle) == cap) saturated = middle;
+            else lower = middle;
+        }
     }
+    for (int i = 1; i < box.M; ++i) {
+        const double squaredWave = box.get_kD(i, wavevector.data());
+        multiplier[i] = inverseSites * (squaredWave >= saturated ? cap : gain(squaredWave));
+    }
+    scftRaceStage("pressure_symbol_ready", 0, box.densityEvaluations);
     std::cout << "Anderson pressure response cap " << cap << ", uniform multiplier 1\n";
     return thrust::device_vector<double>(multiplier);
 }
@@ -130,6 +148,8 @@ __global__ void multiplyPressure(Complex* values, const double* multiplier, int 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < sites) values[i] *= multiplier[i];
 }
+
+#include "scft_sparse_pressure.cuh"
 
 __global__ void captureMixState(MixFields fields, int sites, Complex* x, Complex* r) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -309,6 +329,7 @@ struct AndersonMixer {
     const ResearchMethod method;
     const PressurePhase pressurePhase;
     thrust::device_vector<double> pressureWeights, accessibility;
+    std::unique_ptr<SparsePressurePlan> sparsePressure;
     DeviceField pressureScratch, pressureSums;
     thrust::device_vector<unsigned char> pressureReduceScratch;
     size_t pressureReduceBytes = 0;
@@ -364,6 +385,11 @@ struct AndersonMixer {
             throw std::runtime_error("Binary coordinates require the direct period-two parent");
         if (cadenceGram) std::cout << "Anderson Gram generation cache enabled\n";
         if (tiledGram) std::cout << "Anderson Gram two-output tiles enabled\n";
+        if (std::getenv("SCFT_MATILDA_PRESSURE_SPARSE") && !localizedPressure(method) && !pressureWeights.empty()) {
+            auto trial = std::make_unique<SparsePressurePlan>(box, std::strtod(pressureCap(method), nullptr), pressureWeights);
+            std::cout << "Sparse pressure modes " << trial->modes.size() << '\n';
+            if (trial->active()) sparsePressure = std::move(trial);
+        }
         if (localizedPressure(method)) {
             std::cout << "SCFT localized pressure "
                       << (method == ResearchMethod::ParticlePressure ? "particle" : "pore")
@@ -529,6 +555,10 @@ struct AndersonMixer {
                 const Complex center = thrust::reduce(thrust::device, delta, delta + box.M, Complex{}) / sites;
                 applyPressureCorrection<<<blocks(), mixThreads>>>(values, scratch, center, box.M);
             }
+            return;
+        }
+        if (sparsePressure) {
+            sparsePressure->apply(values);
             return;
         }
         box.cufftTransformDouble(values, values, 1, false);

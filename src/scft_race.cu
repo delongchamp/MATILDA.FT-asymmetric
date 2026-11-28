@@ -19,6 +19,7 @@
 #include <thrust/copy.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <cub/device/device_reduce.cuh>
+#include <cub/block/block_reduce.cuh>
 
 #include <algorithm>
 #include <array>
@@ -31,6 +32,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -364,8 +366,34 @@ void writeTier2Clock(const Path& out) {
 
 void runPressureProbe(FTS_Box& box, const BinaryModel& model, const Path& out) {
     auto mixer = createAnderson(box, model);
-    if (!mixer || mixer->accessibility.empty())
-        throw std::runtime_error("The pressure probe requires an active localized pressure filter");
+    if (!mixer || mixer->pressureWeights.empty())
+        throw std::runtime_error("The pressure probe requires an active pressure filter");
+    if (mixer->accessibility.empty()) {
+        thrust::host_vector<Complex> input(box.M);
+        std::mt19937_64 random(6221);
+        std::normal_distribution<double> normal;
+        for (auto& value : input) value = Complex{0.17 + normal(random), -0.26 + normal(random)};
+        writeNpy(out / "pressure-input.npy", box, input, 1.0, true);
+        writeNpy(out / "pressure-weights.npy", box, thrust::host_vector<Complex>(mixer->pressureWeights), 1.0);
+        const DeviceField replay = input;
+        auto* field = thrust::raw_pointer_cast(mixer->r.data());
+        for (int iteration = 0; iteration < 2; ++iteration) {
+            thrust::copy(replay.begin(), replay.end(), mixer->r.begin());
+            mixer->filterPressure(field);
+        }
+        constexpr int repeats = 64;
+        ScftProfileWindow timing(1, repeats);
+        for (int iteration = 1; iteration <= repeats; ++iteration) {
+            thrust::copy(replay.begin(), replay.end(), mixer->r.begin());
+            timing.begin(iteration);
+            mixer->filterPressure(field);
+            timing.end(iteration);
+        }
+        timing.exportTo(out / "pressure-events.csv");
+        const thrust::host_vector<Complex> filtered(mixer->r.begin(), mixer->r.begin() + box.M);
+        writeNpy(out / "pressure-output.npy", box, filtered, 1.0, true);
+        return;
+    }
     const auto registered = mixer->accessibility;
     thrust::host_vector<Complex> nonuniform(box.M);
     for (int i = 0; i < box.M; ++i) {
