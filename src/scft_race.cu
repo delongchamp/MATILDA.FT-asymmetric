@@ -243,6 +243,14 @@ void writePartitions(const Path& path, const FTS_Box& box) {
         first = false;
         out << molecule->Q.real();
     }
+    out << "],\"single_chain_partition_complex\":[";
+    first = true;
+    for (const auto* molecule : box.Molecs) {
+        if (molecule->molec_type == "HParticle") continue;
+        if (!first) out << ',';
+        first = false;
+        out << '[' << molecule->Q.real() << ',' << molecule->Q.imag() << ']';
+    }
     out << "]}\n";
 }
 
@@ -620,6 +628,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     int nextMilestone = milestone;
     const int tailUpdates = observeInteger("SCFT_MATILDA_ENDPOINT_TAIL");
     const bool stableStop = std::getenv("SCFT_MATILDA_STABLE_ENDPOINT") != nullptr;
+    const bool saveHoldFields = std::getenv("SCFT_MATILDA_SAVE_HOLD_FIELDS") != nullptr;
     if (stableStop && (!mixer || stopAtNative || stopAtClosure || prepare || tailUpdates)) {
         throw std::runtime_error("Stable stopping requires an ordinary observed solve without a native endpoint tail");
     }
@@ -663,7 +672,11 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                 << std::sqrt(laws.pressure / box.M) << ",\"exchange_rms\":"
                 << std::sqrt(laws.exchange / laws.weight) / std::max(1.0, std::abs(model.chi))
                 << ",\"accessible_fraction\":" << box.Vfree / box.V
+                << ",\"phi_ps_mean\":" << laws.a / box.M
+                << ",\"phi_pmma_mean\":" << laws.b / box.M
+                << ",\"native_silica_mean\":" << laws.mask / box.M
                 << ",\"seconds\":" << secondsSince(processStart) << "}\n";
+        writePartitions(out / "initial-partitions.json", box);
     }
     const int profileCount = observeInteger("SCFT_MATILDA_PROFILE_UPDATES");
     const int profileFirst = observeInteger("SCFT_MATILDA_PROFILE_FIRST");
@@ -773,7 +786,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             writePartitions(directory / "fixed.json", box);
             if (saveAux) writeAuxiliaries(box, directory / "auxiliary");
             timeToExport = secondsSince(processStart);
-            if (stableStop && directory != out) {
+            if (stableStop && (directory != out || stability.verified)) {
                 const auto imaginary = [&](const thrust::host_vector<Complex>& density) {
                     double maximum = 0.0, square = 0.0;
                     for (const auto& value : density) {
@@ -951,8 +964,10 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                         stableEvent(event, previous ? previous : stability.candidate);
                         if (!previous) {
                             const Path target = out / ("candidate-u" + std::to_string(updates));
-                            std::filesystem::create_directory(target);
-                            exportResult(target);
+                            const Path pending = out / ("." + target.filename().string() + ".partial");
+                            std::filesystem::create_directory(pending);
+                            exportResult(pending);
+                            std::filesystem::rename(pending, target);
                             stableEvent("candidate_exported", stability.candidate);
                         }
                     }
@@ -1020,7 +1035,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     }
     stepTiming.exportTo(out / "update-events.csv");
     if (stableStop || !firstPass || (restoredAt && restoredAt >= firstPass)) {
-        exportResult(out, !stability.verified);
+        exportResult(out, !stability.verified || saveHoldFields);
     }
     if (!stableStop && firstPass) {
         auto tail = openOutput(out / "diagnostic-tail.json");
