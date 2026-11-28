@@ -700,8 +700,13 @@ struct AndersonMixer {
         if (parallelNorm) {
             std::array<double, parallelNormPartials> host{};
             auto* scratch = thrust::raw_pointer_cast(partials.data());
-            mixGram<GramLayout::Ordered><<<dim3(1, parallelNormPartials), mixThreads>>>(
-                values, box.M, window, scratch);
+            if (channels == 2 && !scratchState) {
+                mixGram<GramLayout::Ordered, 2><<<dim3(1, parallelNormPartials), mixThreads>>>(
+                    values, box.M, window, scratch);
+            } else {
+                mixGram<GramLayout::Ordered><<<dim3(1, parallelNormPartials), mixThreads>>>(
+                    values, box.M, window, scratch);
+            }
             checkMixCuda(cudaMemcpy(host.data(), scratch, sizeof(host), cudaMemcpyDeviceToHost));
             for (double part : host) square += part;
         } else if (!scratchState) {
