@@ -502,6 +502,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         projectBinaryState(box, model);
     }
     const bool prepare = std::getenv("SCFT_MATILDA_PREPARE_STAGE") != nullptr;
+    const bool stopAtClosure = std::getenv("SCFT_MATILDA_STOP_ON_CLOSURE") != nullptr;
     const bool saveAux = std::getenv("SCFT_MATILDA_AUX_SAVE") != nullptr;
     const bool validationSnapshots = std::getenv("SCFT_MATILDA_VALIDATION_SNAPSHOTS") != nullptr;
     if (std::getenv("SCFT_MATILDA_EXPORT_INITIAL_FORCE")) exportFullForces(box, model, out / "initial-force");
@@ -520,6 +521,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     int updates = 0, nativeStop = 0, passing = 0;
     double closure = 0.0, exchange = 0.0, drift = 0.0;
     bool converged = false;
+    bool closureTargetMet = false;
     const auto solveStart = Clock::now();
     const char* requested = std::getenv("SCFT_MATILDA_ANDERSON");
     const bool requireMixer = std::getenv("SCFT_MATILDA_REQUIRE_ANDERSON") != nullptr;
@@ -576,6 +578,9 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     const int milestone = observeInteger("SCFT_MATILDA_OBSERVE_MILESTONE_S");
     int nextMilestone = milestone;
     const int tailUpdates = observeInteger("SCFT_MATILDA_ENDPOINT_TAIL");
+    if (stopAtClosure && (stopAtNative || prepare || tailUpdates)) {
+        throw std::runtime_error("Closure-only stopping requires an observed solve without an endpoint tail");
+    }
     if (tailUpdates && (!mixer || stopAtNative || tailUpdates % checkEvery || forcePolish || forcedReset)) {
         throw std::runtime_error("Endpoint continuation requires ordinary Anderson convergence and a multiple of ten");
     }
@@ -750,6 +755,8 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (polishUpdate) meta << ",\n  \"fp64_bond_from_update\": " << polishUpdate;
         if (forcedReset) meta << ",\n  \"diagnostic_history_reset_at\": " << forcedReset;
         if (timeBudget) meta << ",\n  \"observe_budget_s\": " << timeBudget;
+        if (stopAtClosure)
+            meta << ",\n  \"closure_target_met\": " << (closureTargetMet ? "true" : "false");
         if (budgetReached) meta << ",\n  \"budget_reached\": true";
         if (restoredAt) {
             meta << ",\n  \"checkpoint_restored_update\": " << restoredAt
@@ -821,6 +828,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                 closure <= maximumClosure && exchange <= maximumExchange && drift <= maximumDrift;
             passing = pass ? passing + 1 : 0;
             converged = passing >= 2;
+            closureTargetMet = stopAtClosure && observedBondsInDouble(box) && closure <= maximumClosure;
             auto& observer = firstPass ? tailTrace : trace;
             observer << updates << ',' << box.densityEvaluations << ',' <<
                 closure << ',' << exchange << ',' << drift << ',' << loadingError << ',' <<
@@ -847,6 +855,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (updates % checkEvery == 0 && timeBudget && secondsSince(processStart) >= timeBudget) {
             budgetReached = true;
         }
+        if (closureTargetMet) break;
         if (!firstPass && ((stopAtNative && native) || (!stopAtNative && converged))) {
             if (!tailUpdates) break;
             firstPass = updates;
