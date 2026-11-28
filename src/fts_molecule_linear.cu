@@ -940,11 +940,18 @@ struct ContourDensity {
     thrust::complex<double> factor;
     int sites;
     int gridSize;
+    bool pairTerms;
 
     __host__ __device__ thrust::complex<double> operator()(int voxel) const {
         thrust::complex<double> density(0.0);
-        for (int site = 0; site < sites; ++site) {
+        const int terms = pairTerms ? sites / 2 : sites;
+        for (int site = 0; site < terms; ++site) {
             density += forward[site * gridSize + voxel] * reverse[voxel - site * gridSize];
+        }
+        if (pairTerms) {
+            density *= 2.0;
+            if (sites % 2 != 0)
+                density += forward[terms * gridSize + voxel] * reverse[voxel - terms * gridSize];
         }
         return density * (factor * exp(field[voxel]));
     }
@@ -983,6 +990,9 @@ void LinearMolec::contractDensity() {
 
 
     const auto reverse = reverseHistory();
+    // Only a single block with a shared reverse tape deposits mirror products
+    // into the same block and species observables.
+    const bool pairTerms = shareReverse && numBlocks == 1 && optionEnabled("SCFT_MATILDA_DENSITY_PAIR_CONTOUR");
     if (!fuseDensity) thrust::fill(d_cDensity.begin(), d_cDensity.end(), 0.0);
     int ind = 0;
     for ( int b=0 ; b<numBlocks; b++ ) {
@@ -993,7 +1003,7 @@ void LinearMolec::contractDensity() {
             const ContourDensity contract{
                 thrust::raw_pointer_cast(contourLevel(start, false)),
                 thrust::raw_pointer_cast(contourLevel(Ntot - 1 - start, true)),
-                thrust::raw_pointer_cast(species.d_w.data()), factor, N[b], pairedHistory ? 2 * M : M};
+                thrust::raw_pointer_cast(species.d_w.data()), factor, N[b], pairedHistory ? 2 * M : M, pairTerms};
             if (directDensity) {
                 thrust::for_each(thrust::device, voxel, voxel + M, AccumulateContourDensity{
                     contract, thrust::raw_pointer_cast(d_density.data() + b * M),
