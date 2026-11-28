@@ -55,6 +55,26 @@ struct MixFields {
     double timestep[3];
 };
 
+enum class FieldCoordinates { Full, Projected, Reduced };
+
+FieldCoordinates fieldCoordinates() {
+    const char* name = std::getenv("SCFT_MATILDA_FIELD_COORDS");
+    if (!name) return FieldCoordinates::Full;
+    if (std::string_view(name) == "projected") return FieldCoordinates::Projected;
+    if (std::string_view(name) == "reduced") return FieldCoordinates::Reduced;
+    throw std::runtime_error("Field coordinates must be projected or reduced");
+}
+
+__global__ void projectBinaryFields(MixFields fields, const Complex* particle,
+                                    double scale, double chi, int sites) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= sites) return;
+    const Complex mobile = particle ? Complex{1.0} - scale * particle[i] : Complex{1.0};
+    const Complex plus = Complex{0.0, -0.5 * chi} * mobile;
+    fields.field[0][i] = (fields.field[0][i] + fields.field[1][i]) - plus;
+    fields.field[1][i] = plus;
+}
+
 struct MixWindow {
     int history;
     int slot[maxMixHistory + 1];
@@ -121,6 +141,22 @@ __global__ void captureMixState(MixFields fields, int sites, Complex* x, Complex
     }
 }
 
+__global__ void captureReducedState(MixFields fields, int sites, Complex* x, Complex* r,
+                                    Complex* raw) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= sites) return;
+    for (int c = 0; c < 3; ++c) raw[c * sites + i] = -fields.timestep[c] * fields.force[c][i];
+    x[i] = fields.field[0][i] + fields.field[1][i];
+    x[sites + i] = fields.field[2][i];
+    r[i] = raw[i];
+    r[sites + i] = raw[2 * sites + i];
+}
+
+__global__ void addFloryPlusToPressure(Complex* pressure, const Complex* plus, int sites) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < sites) pressure[i] += plus[i];
+}
+
 __device__ Complex residualColumn(const Complex* r, int width, int i, MixWindow window, int column) {
     if (column == window.history) return r[window.slot[column] * width + i];
     return r[window.slot[column + 1] * width + i] - r[window.slot[column] * width + i];
@@ -148,17 +184,17 @@ __host__ __device__ MixGramEntry mixGramEntry(int index, int history) {
     return {index / dimensions, index % dimensions};
 }
 
-template<GramLayout layout>
+template<GramLayout layout, int channels = 3>
 __global__ void mixGram(const Complex* r, int sites, MixWindow window, double* parts) {
     __shared__ double totals[mixThreads];
-    const int width = 3 * sites;
+    const int width = channels * sites;
     const auto [row, column] = mixGramEntry<layout>(blockIdx.x, window.history);
     double sum = 0.0;
     for (int i = blockIdx.y * blockDim.x + threadIdx.x; i < width; i += blockDim.x * gridDim.y) {
         const Complex a = residualColumn(r, width, i, window, row);
         const Complex b = residualColumn(r, width, i, window, column);
         // Compensate for the smaller exchange EM step in the fit.
-        const double weight = i / sites == 2 ? 4.0 : 1.0;
+        const double weight = i / sites == channels - 1 ? 4.0 : 1.0;
         sum += weight * (a.real() * b.real() + a.imag() * b.imag());
     }
     totals[threadIdx.x] = sum;
@@ -209,18 +245,24 @@ __global__ void tiledMixGram(const Complex* r, int sites, MixWindow window, Gram
     }
 }
 
+template<int channels = 3>
 __global__ void applyMix(MixFields fields, int sites, const Complex* x, const Complex* r, MixWindow window) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= sites) return;
-    for (int component = 0; component < 3; ++component) {
-        const auto index = [&](int j) { return (3 * window.slot[j] + component) * sites + i; };
+    for (int component = 0; component < channels; ++component) {
+        const auto index = [&](int j) { return (channels * window.slot[j] + component) * sites + i; };
         int current = index(window.history);
         Complex next = x[current] + r[current];
         for (int h = 0; h < window.history; ++h) {
             const int a = index(h), b = index(h + 1);
             next -= window.gamma[h] * ((x[b] - x[a]) + (r[b] - r[a]));
         }
-        fields.field[component][i] = next;
+        if constexpr (channels == 2) {
+            if (component == 0) fields.field[0][i] = next - fields.field[1][i];
+            else fields.field[2][i] = next;
+        } else {
+            fields.field[component][i] = next;
+        }
     }
 }
 
@@ -251,7 +293,10 @@ struct AndersonMixer {
     const bool cadenceGram = std::getenv("SCFT_MATILDA_GRAM_CADENCE_CACHE") != nullptr;
     const bool tiledGram = std::getenv("SCFT_MATILDA_GRAM_TILED") != nullptr;
     const bool verifyCache = std::getenv("SCFT_MATILDA_MIX_VERIFY_CACHE") != nullptr;
+    const FieldCoordinates coordinates;
+    const int channels, particleSpecies;
     DeviceField x, r;
+    DeviceField rawResidual;
     thrust::device_vector<double> partials;
     const ResearchMethod method;
     const PressurePhase pressurePhase;
@@ -291,18 +336,24 @@ struct AndersonMixer {
 
     AndersonMixer(FTS_Box& box_, PotentialIncompress& pressure_, PotentialFlory& flory_,
                   int history_, bool orderedGram_, bool cacheGram_, bool parallelNorm_, MixTrial trial_,
-                  ResearchMethod method_, int particle)
+                  ResearchMethod method_, int particle, FieldCoordinates coordinates_)
         : box(box_), pressure(pressure_), flory(flory_), history(history_), orderedGram(orderedGram_),
           cacheGram(cacheGram_), parallelNorm(parallelNorm_),
           trial(trial_), cadence(trial == MixTrial::Period4 ? 4 : trial == MixTrial::Period2 ? 2 : 1),
           ridgeEnabled(trial == MixTrial::RidgeFixed || trial == MixTrial::RidgeAdaptive),
-          x(size_t(history + 1) * 3 * box.M), r(x.size()),
+          coordinates(coordinates_), channels(coordinates == FieldCoordinates::Reduced ? 2 : 3),
+          particleSpecies(particle), x(size_t(history + 1) * channels * box.M), r(x.size()),
+          rawResidual(channels == 2 ? 3 * box.M : 0),
           partials(std::max((cadenceGram || tiledGram ? 2 : 1) * gramEntryCount(history) * mixPartials,
                             parallelNorm ? parallelNormPartials : 0)),
           method(method_), pressurePhase(requestedPressurePhase(localizedPressure(method))),
           pressureWeights(pressureMultiplier(box, pressureCap(method))) {
         if ((cadenceGram || tiledGram) && !orderedGram)
             throw std::runtime_error("Cadence and tiled Gram require the ordered backend");
+        if (coordinates != FieldCoordinates::Full &&
+            (method != ResearchMethod::Direct || trial != MixTrial::Period2 || cadenceGram || tiledGram ||
+             std::getenv("SCFT_MATILDA_GMRES_FP64") || std::getenv("SCFT_MATILDA_MIX_LAG_WINDOWS")))
+            throw std::runtime_error("Binary coordinates require the direct period-two parent");
         if (cadenceGram) std::cout << "Anderson Gram generation cache enabled\n";
         if (tiledGram) std::cout << "Anderson Gram two-output tiles enabled\n";
         if (localizedPressure(method)) {
@@ -398,7 +449,7 @@ struct AndersonMixer {
         retained = 1;
         cachedWindow.history = 0;
         capture(0);
-        norm = residualNorm(0);
+        norm = rawNorm(0);
         if (!std::isfinite(norm)) throw std::runtime_error("Nonfinite residual at mixing restart");
         preconditionAcceptedPressure(0);
         generations[0] = ++generation;
@@ -428,12 +479,20 @@ struct AndersonMixer {
     }
 
     void preconditionAcceptedPressure(int slot) {
+        auto* values = thrust::raw_pointer_cast(r.data()) + size_t(slot) * channels * box.M;
+        filterPressure(values);
+        if (channels == 2) {
+            addFloryPlusToPressure<<<blocks(), mixThreads>>>(
+                values, thrust::raw_pointer_cast(rawResidual.data()) + box.M, box.M);
+        }
+    }
+
+    void filterPressure(Complex* values) {
         if (!pressureFilterActive()) return;
         ScftProfileRange range("pressure filter");
         ++pressureFilterExecutions;
         // The current residual is raw through the growth test. Only accepted
         // states enter the preconditioned fit and update.
-        auto* values = thrust::raw_pointer_cast(r.data()) + size_t(slot) * 3 * box.M;
         if (localizedPressure(method)) {
             auto* scratch = thrust::raw_pointer_cast(pressureScratch.data());
             const auto* weight = thrust::raw_pointer_cast(accessibility.data());
@@ -474,9 +533,15 @@ struct AndersonMixer {
         ScftProfileRange range("force and history capture");
         pressure.computeForce();
         flory.computeForce();
-        const size_t offset = size_t(slot) * 3 * box.M;
-        captureMixState<<<blocks(), mixThreads>>>(fields(), box.M,
-            thrust::raw_pointer_cast(x.data() + offset), thrust::raw_pointer_cast(r.data() + offset));
+        const size_t offset = size_t(slot) * channels * box.M;
+        auto* state = thrust::raw_pointer_cast(x.data() + offset);
+        auto* residual = thrust::raw_pointer_cast(r.data() + offset);
+        if (channels == 2) {
+            captureReducedState<<<blocks(), mixThreads>>>(fields(), box.M, state, residual,
+                                                         thrust::raw_pointer_cast(rawResidual.data()));
+        } else {
+            captureMixState<<<blocks(), mixThreads>>>(fields(), box.M, state, residual);
+        }
     }
 
     int gramEntryCount(int differences) const {
@@ -491,8 +556,12 @@ struct AndersonMixer {
         const int elements = layout == GramLayout::Extend ? 2 * window.history : gramEntryCount(window.history);
         std::array<double, (maxMixHistory + 1) * (maxMixHistory + 1) * mixPartials> host{};
         auto* scratch = thrust::raw_pointer_cast(partials.data());
-        mixGram<layout><<<dim3(elements, mixPartials), mixThreads>>>(
-            thrust::raw_pointer_cast(r.data()), box.M, window, scratch);
+        const auto* residual = thrust::raw_pointer_cast(r.data());
+        if (channels == 2) {
+            mixGram<layout, 2><<<dim3(elements, mixPartials), mixThreads>>>(residual, box.M, window, scratch);
+        } else {
+            mixGram<layout><<<dim3(elements, mixPartials), mixThreads>>>(residual, box.M, window, scratch);
+        }
         checkMixCuda(cudaMemcpy(host.data(), scratch, elements * mixPartials * sizeof(double), cudaMemcpyDeviceToHost));
         for (int element = 0; element < elements; ++element) {
             // Retain the published operand order and host reduction for every consumed entry.
@@ -636,6 +705,11 @@ struct AndersonMixer {
         return std::sqrt(square);
     }
 
+    double rawNorm(int slot) {
+        if (channels == 2) return residualNorm(0, thrust::raw_pointer_cast(rawResidual.data()));
+        return residualNorm(slot);
+    }
+
     bool solveCoefficients(MixWindow& window, const GramMatrix& gramMatrix, bool native) {
         ScftProfileRange range("Anderson solve");
         const int n = window.history;
@@ -762,14 +836,23 @@ struct AndersonMixer {
 
     void evaluate(MixWindow window, int next, double gain = 1.0) {
         ScftProfileRange range("mix candidate and density");
-        if (gain == 1.0) {
+        if (channels == 2) {
+            applyMix<2><<<blocks(), mixThreads>>>(fields(), box.M,
+                thrust::raw_pointer_cast(x.data()), thrust::raw_pointer_cast(r.data()), window);
+        } else if (gain == 1.0) {
             regionalApplied = evaluateRegional(window);
-            if (!regionalApplied) applyMix<<<blocks(), mixThreads>>>(fields(), box.M,
+            if (!regionalApplied) applyMix<><<<blocks(), mixThreads>>>(fields(), box.M,
                 thrust::raw_pointer_cast(x.data()), thrust::raw_pointer_cast(r.data()), window);
         } else {
             const size_t offset = size_t(window.slot[0]) * 3 * box.M;
             applyScaledPlain<<<blocks(), mixThreads>>>(fields(), box.M,
                 thrust::raw_pointer_cast(x.data() + offset), thrust::raw_pointer_cast(r.data() + offset), gain);
+        }
+        if (coordinates == FieldCoordinates::Projected) {
+            const auto* fixed = particleSpecies < 0 ? nullptr :
+                thrust::raw_pointer_cast(box.Species[particleSpecies].d_density.data());
+            projectBinaryFields<<<blocks(), mixThreads>>>(fields(), fixed, 1.0 / (box.C * box.Nr),
+                                                        flory.chiN, box.M);
         }
         box.rebuildRaceDensities(true);
         capture(next);
@@ -816,7 +899,7 @@ struct AndersonMixer {
         const bool spectral = method == ResearchMethod::BB1 && bbReady && eligible && !fitPhase;
         const double gain = spectral ? spectralGain(slots) : 1.0;
         if (!corrected) evaluate(window, next, gain);
-        double nextNorm = residualNorm(next);
+        double nextNorm = rawNorm(next);
         const bool rejected = !corrected && (window.history || gain != 1.0) &&
             (!std::isfinite(nextNorm) || nextNorm > 1.35 * norm);
         if (spectral) {
@@ -836,7 +919,7 @@ struct AndersonMixer {
             retained = 1;
             cachedWindow.history = 0;
             evaluate(damped, next);
-            nextNorm = residualNorm(next);
+            nextNorm = rawNorm(next);
         } else if (window.history) {
             ++mixedSteps;
         }
@@ -944,5 +1027,5 @@ std::unique_ptr<AndersonMixer> createAnderson(FTS_Box& box, const BinaryModel& m
     const char* research = std::getenv("SCFT_MATILDA_RESEARCH_METHOD");
     std::cout << "SCFT research method " << (research ? research : "direct") << std::endl;
     return std::make_unique<AndersonMixer>(box, *pressure, *flory, history, orderedGram, cacheGram,
-                                           parallelNorm, trial, method, model.np);
+                                           parallelNorm, trial, method, model.np, fieldCoordinates());
 }

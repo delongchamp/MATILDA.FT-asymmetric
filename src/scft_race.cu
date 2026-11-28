@@ -3,6 +3,7 @@
 
 #include "scft_race.h"
 #include "FTS_Box.h"
+#include "fts_moleculeHParticle.h"
 #include "fts_molecule_linear.h"
 #include "fts_potential_flory.h"
 #include "fts_potential_incompress.h"
@@ -290,6 +291,67 @@ void targetInput(FTS_Box& box, const char* input) {
     scftRaceStage("transferred_density", 0, box.densityEvaluations);
 }
 
+std::pair<PotentialIncompress*, PotentialFlory*> binaryForces(FTS_Box& box) {
+    PotentialIncompress* pressure = nullptr;
+    PotentialFlory* flory = nullptr;
+    for (auto* potential : box.Potentials) {
+        if (auto* term = dynamic_cast<PotentialIncompress*>(potential)) pressure = term;
+        if (auto* term = dynamic_cast<PotentialFlory*>(potential)) flory = term;
+    }
+    if (!pressure || !flory) throw std::runtime_error("Missing the two native force operators");
+    return {pressure, flory};
+}
+
+void projectBinaryState(FTS_Box& box, const BinaryModel& model) {
+    const auto [pressure, flory] = binaryForces(box);
+    bool eligible = model.canonical && std::isfinite(box.C) && std::isfinite(box.Nr) &&
+        std::isfinite(model.chi) && model.chi != 0 &&
+        (flory->actsOn == std::vector<std::string>{"A", "B"} ||
+         flory->actsOn == std::vector<std::string>{"B", "A"});
+    for (auto* potential : box.Potentials) eligible = eligible && !potential->zeroMean;
+    for (const auto* molecule : box.Molecs) {
+        if (molecule->molec_type != "HParticle") continue;
+        const auto* particle = dynamic_cast<const ParticleMolec*>(molecule);
+        eligible = eligible && particle && model.np >= 0 && particle->particleSpecies == "NP";
+    }
+    if (!eligible) throw std::runtime_error("Model is ineligible for the binary projection");
+    const auto fields = nativeAuxiliaryFields(box);
+    MixFields view{};
+    for (size_t i = 0; i < fields.size(); ++i) view.field[i] = thrust::raw_pointer_cast(fields[i]->data());
+    const auto* fixed = model.np < 0 ? nullptr : deviceData(box.Species[model.np].d_density);
+    projectBinaryFields<<<(box.M + mixThreads - 1) / mixThreads, mixThreads>>>(
+        view, fixed, 1.0 / (box.C * box.Nr), model.chi, box.M);
+    box.rebuildRaceDensities(true);
+}
+
+void exportFullForces(FTS_Box& box, const BinaryModel& model, const Path& dir) {
+    std::filesystem::create_directories(dir);
+    const auto [pressure, flory] = binaryForces(box);
+    pressure->computeForce();
+    flory->computeForce();
+    const auto& a = box.Species[model.a];
+    const auto& b = box.Species[model.b];
+    writeNpy(dir / "force_pressure.npy", box, pressure->d_dHdw, 1.0, true);
+    writeNpy(dir / "force_plus.npy", box, flory->d_dHdwpl, 1.0, true);
+    writeNpy(dir / "force_minus.npy", box, flory->d_dHdwmi, 1.0, true);
+    writeNpy(dir / "density_ps.npy", box, a.d_density, 1.0, true);
+    writeNpy(dir / "density_pmma.npy", box, b.d_density, 1.0, true);
+    writeNpy(dir / "w_ps.npy", box, a.d_w, 1.0, true);
+    writeNpy(dir / "w_pmma.npy", box, b.d_w, 1.0, true);
+    if (model.np >= 0)
+        writeNpy(dir / "density_np.npy", box, box.Species[model.np].d_density, 1.0, true);
+    writeAuxiliaries(box, dir);
+    auto partitions = openOutput(dir / "partition.csv");
+    partitions << "real,imag\n";
+    for (const auto* molecule : box.Molecs)
+        if (molecule->molec_type != "HParticle") partitions << molecule->Q.real() << ',' << molecule->Q.imag() << '\n';
+    auto metadata = openOutput(dir / "force.json");
+    metadata << "{\"C\":" << box.C << ",\"Nr\":" << box.Nr << ",\"chiN\":" << model.chi
+             << ",\"fraction_a\":" << model.fractionA << ",\"fraction_b\":" << model.fractionB
+             << ",\"density_evals\":" << box.densityEvaluations << ",\"seconds\":" << secondsSince(processStart)
+             << ",\"fp64\":" << (observedBondsInDouble(box) ? "true" : "false") << "}\n";
+}
+
 void writeTier2Clock(const Path& out) {
     if (!std::getenv("SCFT_MATILDA_OUTER_CLOCK")) return;
     auto clock = openOutput(out / "native-clock.txt");
@@ -432,6 +494,11 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     if (const char* input = std::getenv("SCFT_MATILDA_AUX_INPUT")) {
         if (stopAtNative) throw std::runtime_error("An auxiliary transfer requires the observed solver");
         targetInput(box, input);
+    }
+    if (fieldCoordinates() != FieldCoordinates::Full) {
+        if (stopAtNative || restorePath || checkpointPath)
+            throw std::runtime_error("Binary solve uses the observed native restart path and fresh full fields");
+        projectBinaryState(box, model);
     }
     const bool prepare = std::getenv("SCFT_MATILDA_PREPARE_STAGE") != nullptr;
     const bool saveAux = std::getenv("SCFT_MATILDA_AUX_SAVE") != nullptr;
@@ -616,6 +683,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (particle) writeNpy(out / "np_fraction.npy", box, particle->d_density, scale);
         writePartitions(out / "fixed.json", box);
         if (saveAux) writeAuxiliaries(box, out / "auxiliary");
+        if (std::getenv("SCFT_MATILDA_EXPORT_RAW_FORCE")) exportFullForces(box, model, out / "raw-force");
         scftRaceStage("export_done", updates, box.densityEvaluations);
         const Path temporary = out / "solver.tmp";
         auto meta = openOutput(temporary);
@@ -830,6 +898,14 @@ void runScftRace(FTS_Box& box, int nsteps, const char* mode) {
         }
         const BinaryModel model(box);
         if (operation == "fixed") runFixed(box, model, output);
+        else if (operation == "force-probe") {
+            if (const char* input = std::getenv("SCFT_MATILDA_AUX_INPUT")) targetInput(box, input);
+            exportFullForces(box, model, output);
+            if (std::getenv("SCFT_MATILDA_PROBE_PROJECTION")) {
+                projectBinaryState(box, model);
+                exportFullForces(box, model, Path(output) / "projected");
+            }
+        }
         else if (operation == "pressure-probe") runPressureProbe(box, model, output);
         else if (operation == "aux-start") {
             writeTier2Clock(output);
