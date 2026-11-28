@@ -992,7 +992,13 @@ void LinearMolec::contractDensity() {
     const auto reverse = reverseHistory();
     // Only a single block with a shared reverse tape deposits mirror products
     // into the same block and species observables.
-    const bool pairTerms = shareReverse && numBlocks == 1 && optionEnabled("SCFT_MATILDA_DENSITY_PAIR_CONTOUR");
+    const char* contour = std::getenv("SCFT_MATILDA_DENSITY_PAIR_CONTOUR");
+    const std::string_view when(contour ? contour : "");
+    const char* precision = std::getenv("SCFT_MATILDA_FP32_BOND");
+    const std::string_view bondMode(precision ? precision : "");
+    const bool mixed = !mybox->fullPrecisionBonds && (bondMode == "1" || bondMode == "polish");
+    const bool pairTerms = shareReverse && numBlocks == 1 &&
+        (when == "1" || (mixed && when == "mixed") || (!mixed && when == "fp64"));
     if (!fuseDensity) thrust::fill(d_cDensity.begin(), d_cDensity.end(), 0.0);
     int ind = 0;
     for ( int b=0 ; b<numBlocks; b++ ) {
