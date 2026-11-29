@@ -24,6 +24,7 @@ struct HsmlDifference {
 class HsmlInference {
     FTS_Box& box;
     const BinaryModel& physics;
+    Path output;
     LinearMolec *aChain = nullptr, *bChain = nullptr;
     void* library = nullptr;
     void* model = nullptr;
@@ -44,6 +45,7 @@ class HsmlInference {
     bool shadowMode = false;
     bool fault = false;
     bool inject = false;
+    bool saveAudits = false;
 
     template<class Function>
     Function symbol(const char* name) {
@@ -153,6 +155,8 @@ public:
             lateCadence = observeInteger("SCFT_MATILDA_HSML_LATE_CADENCE");
             shadowMode = std::getenv("SCFT_MATILDA_HSML_SHADOW") != nullptr;
             inject = std::getenv("SCFT_MATILDA_HSML_INJECT_FAILURE") != nullptr;
+            saveAudits = std::getenv("SCFT_MATILDA_HSML_SAVE_AUDITS") != nullptr;
+            if (saveAudits) this->output = output;
             if (lateCadence && (!exploratoryLate || earlyUpdates || (lateCadence != 2 && lateCadence != 8)))
                 throw std::runtime_error("Late cadence requires bounded exploratory FP64 work without native stability events");
             if (earlyUpdates != 1 && earlyUpdates != 2 && earlyUpdates != 4 && earlyUpdates != 8 &&
@@ -216,6 +220,8 @@ public:
             const auto error = compare();
             restore = !(error.pressure <= tolerance && error.exchange <= tolerance);
             logAudit(restore ? "native-audit-rollback" : "native-audit-passed", error);
+            if (saveAudits)
+                exportFullForces(box, physics, output / "hsml-audit-states" / ("u" + std::to_string(step)));
         }
         if (restore) {
             const auto fields = nativeAuxiliaryFields(box);

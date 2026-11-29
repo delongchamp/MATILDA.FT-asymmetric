@@ -50,6 +50,20 @@ class PeriodicUNet(nn.Module):
         return self.output(self.dec_shallow(up + shallow if self.additive else torch.cat((shallow, up), dim=1)))
 
 
+class SharedDensity(nn.Module):
+    """Use the same propagator surrogate for both 40-site homopolymers."""
+
+    def __init__(self, width, additive):
+        super().__init__()
+        self.network = PeriodicUNet(4, 2, width, additive)
+
+    def forward(self, values):
+        mask = values[:, 4:5]
+        ps = self.network(torch.cat((values[:, :2], mask, values[:, 5:6]), dim=1))
+        pmma = self.network(torch.cat((values[:, 2:4], mask, values[:, 6:7]), dim=1))
+        return torch.cat((ps, pmma), dim=1)
+
+
 def tiled(model, values, core):
     if not core:
         return model(values)

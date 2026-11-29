@@ -36,6 +36,43 @@ def put_json(path, record):
     temporary.replace(path)
 
 
+def archive_case(scratch, final, row, reserve_bytes):
+    size = sum(p.stat().st_size for p in scratch.rglob("*") if p.is_file())
+    row["scratch_bytes"] = size
+    free = shutil.disk_usage(final.parent).free
+    if free < size + reserve_bytes:
+        row.update(status="platter_budget_exhausted", free_bytes=free)
+        return
+    before = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix=f".{final.name}-", dir=final.parent) as folder:
+        incoming = Path(folder) / "product"
+        shutil.copytree(scratch, incoming)
+        row["archive_s"] = time.monotonic() - before
+        put_json(incoming / "record.json", row)
+        if final.exists():
+            raise FileExistsError(final)
+        incoming.rename(final)
+
+
+def recover(root):
+    """Reconcile abandoned claims after the coordinator has joined its workers."""
+    queue = root / "queue"
+    for request in sorted((queue / "running").glob("*.json")):
+        finished = queue / "finished" / request.name
+        final = root / "cases" / request.stem
+        if final.is_dir():
+            row = read_json(final / "record.json")
+            if row.get("draw_id") != int(request.stem):
+                raise ValueError(f"Invalid durable archive for {request.stem}")
+            put_json(finished, row)
+            request.unlink()
+        elif finished.is_file():
+            request.unlink()
+        else:
+            request.rename(queue / "queued" / request.name)
+        print(f"Reconciled abandoned claim {request.stem}", flush=True)
+
+
 def enqueue(root, cohort):
     population = root / "population"
     register = read_json(population / "registered-draws.json")
@@ -207,20 +244,8 @@ def collect(args):
                             draw.rename(queue / "queued" / draw.name)
                             print(json.dumps(identity | result), flush=True)
                             continue
-                        size = sum(p.stat().st_size for p in scratch.rglob("*") if p.is_file())
-                        free = shutil.disk_usage(args.root).free
-                        if free < size + args.reserve_gib * GIB:
-                            result.update(status="platter_budget_exhausted", free_bytes=free)
-                        identity.update(result, scratch_bytes=size, run_and_audit_s=time.monotonic() - started)
-                        if result["status"] != "platter_budget_exhausted":
-                            before = time.monotonic()
-                            incoming = Path(tempfile.mkdtemp(prefix=f".{draw.stem}-", dir=final.parent))
-                            shutil.copytree(scratch, incoming, dirs_exist_ok=True)
-                            identity["archive_s"] = time.monotonic() - before
-                            put_json(incoming / "record.json", identity)
-                            if final.exists():
-                                raise FileExistsError(final)
-                            incoming.rename(final)
+                        identity.update(result, run_and_audit_s=time.monotonic() - started)
+                        archive_case(scratch, final, identity, args.reserve_gib * GIB)
                 except Exception as error:
                     identity.update(status="producer_error", error=str(error))
                 put_json(queue / "finished" / draw.name, identity)
@@ -239,6 +264,8 @@ def main():
     init = sub.add_parser("enqueue")
     init.add_argument("root", type=Path)
     init.add_argument("cohort", choices=("pilot", "tranche32", "nominal"))
+    recovery = sub.add_parser("recover-after-workers-exit")
+    recovery.add_argument("root", type=Path)
     worker = sub.add_parser("worker")
     worker.add_argument("root", type=Path)
     worker.add_argument("--gpu", required=True)
@@ -250,6 +277,8 @@ def main():
     args = parser.parse_args()
     if args.task == "enqueue":
         enqueue(args.root, args.cohort)
+    elif args.task == "recover-after-workers-exit":
+        recover(args.root)
         return 0
     return collect(args)
 

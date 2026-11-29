@@ -1,7 +1,8 @@
 """Train initial HS192 seed and density models with parent-exclusive native labels."""
 
 import argparse
-from collections import OrderedDict
+from collections import defaultdict, OrderedDict
+from itertools import zip_longest
 import json
 from pathlib import Path
 import time
@@ -10,7 +11,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from model import PeriodicUNet
+from model import PeriodicUNet, SharedDensity
 
 SEEDS = ("w_pressure", "w_flory_plus", "w_flory_minus")
 POTENTIALS = ("w_ps", "w_pmma")
@@ -24,6 +25,13 @@ def load_json(path):
 def records(root, split):
     rows = [load_json(path) for path in sorted((root / "queue/finished").glob("*.json"))]
     return [row for row in rows if row["split"] == split and row["status"] == "native_held"]
+
+
+def by_parent(rows):
+    parents = defaultdict(list)
+    for row in rows:
+        parents[row["parent"]].append(row)
+    return [row for group in zip_longest(*parents.values()) for row in group if row is not None]
 
 
 def array(directory, name):
@@ -47,12 +55,13 @@ def channels(fields, selection):
 
 
 class Patches:
-    def __init__(self, root, mode, cases, core, seed):
+    def __init__(self, root, mode, cases, core, seed, extra_pairs=None):
         self.root, self.mode, self.core = root, mode, core
         self.halo = PeriodicUNet.halo
         self.rng = np.random.default_rng(seed)
         self.data = OrderedDict()
         self.examples = []
+        self.extra = []
         for row in cases:
             case = root / "cases" / str(row["draw_id"])
             if mode == "seed":
@@ -60,6 +69,13 @@ class Patches:
             else:
                 phases = {state["phase"] for state in row["phase_states"] if state["status"] == "accepted"}
                 self.examples.extend((case, phase) for phase in sorted(phases))
+        if extra_pairs:
+            known = {row["draw_id"] for row in cases}
+            for entry in load_json(extra_pairs):
+                if entry["draw_id"] not in known:
+                    raise ValueError("An extra density pair is outside the selected training cases")
+                case = root / "cases" / str(entry["draw_id"])
+                self.extra.append((case, extra_pairs.parent / entry["state"]))
 
     def lookup(self, case, phase):
         key = (case, phase)
@@ -78,7 +94,7 @@ class Patches:
             targets = tuple(array(run / "auxiliary", name) for name in SEEDS)
             scale = 1
         else:
-            state = run / "native-training-states" / phase
+            state = phase if isinstance(phase, Path) else run / "native-training-states" / phase
             inputs = (*[array(state, field) for field in POTENTIALS], mask, inventory[0], inventory[1])
             targets = tuple(array(state, field) for field in DENSITIES)
             scale = load_json(state / "state.json")["polymer_fraction_from_raw_density"]
@@ -89,9 +105,11 @@ class Patches:
         return payload
 
     def sample(self, index=None):
-        if index is None:
-            index = self.rng.integers(len(self.examples))
-        shape, fields, references, scale, mask = self.lookup(*self.examples[index])
+        if index is None and self.extra and self.rng.random() < .2:
+            sample = self.extra[self.rng.integers(len(self.extra))]
+        else:
+            sample = self.examples[self.rng.integers(len(self.examples)) if index is None else index]
+        shape, fields, references, scale, mask = self.lookup(*sample)
         start = (self.rng.integers(np.array(shape) // 4) * 4).tolist()
         expanded = [np.arange(i - self.halo, i + self.core + self.halo) % n for i, n in zip(start, shape, strict=True)]
         center = [np.arange(i, i + self.core) % n for i, n in zip(start, shape, strict=True)]
@@ -158,23 +176,40 @@ def main():
     cli.add_argument("--steps", type=int, default=600)
     cli.add_argument("--core", type=int, default=16)
     cli.add_argument("--additive", action="store_true")
+    cli.add_argument("--shared", action="store_true")
+    cli.add_argument("--extra-pairs", type=Path, help="Index of exact off-trajectory evaluations from training cases")
+    cli.add_argument("--nested-under", type=Path, help="Keep the smaller training set as the exact prefix")
     args = cli.parse_args()
     if args.core % 4:
         cli.error("A core aligned to four voxels is required")
+    if args.shared and args.mode != "density":
+        cli.error("The shared per-chain model is a density evaluator")
+    if args.extra_pairs and args.mode != "density":
+        cli.error("Off-trajectory pairs require density training")
     if not torch.cuda.is_available():
         raise RuntimeError("HS192 training requires CUDA")
     torch.set_num_threads(2)
     torch.manual_seed(192)
     device = torch.device("cuda")
-    train_rows = records(args.corpus, "train")[:args.train_cases]
-    valid_rows = records(args.corpus, "validation")
+    train_rows = by_parent(records(args.corpus, "train"))
+    valid_rows = by_parent(records(args.corpus, "validation"))
+    if args.nested_under:
+        smaller = load_json(args.nested_under)
+        lookup = {row["draw_id"]: row for row in train_rows}
+        prefix = [lookup[draw] for draw in smaller["training_draws"]]
+        train_rows = prefix + [row for row in train_rows if row not in prefix]
+        validation = {row["draw_id"]: row for row in valid_rows}
+        valid_rows = [validation[draw] for draw in smaller["validation_draws"]]
+    train_rows = train_rows[:args.train_cases]
     if len(train_rows) < args.train_cases or not valid_rows:
         raise ValueError("Requested held training subset and a validation subset are required")
     assert not {r["parent"] for r in train_rows}.intersection(r["parent"] for r in valid_rows)
-    train = Patches(args.corpus, args.mode, train_rows, args.core, 1)
+    train = Patches(args.corpus, args.mode, train_rows, args.core, 1, args.extra_pairs)
     valid = Patches(args.corpus, args.mode, valid_rows, args.core, 2)
     scales = moments(train)
-    model = Deployment(PeriodicUNet(len(scales[0]), len(scales[2]), args.width, args.additive), *scales).to(device)
+    network = SharedDensity(args.width, args.additive) if args.shared else PeriodicUNet(
+        len(scales[0]), len(scales[2]), args.width, args.additive)
+    model = Deployment(network, *scales).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.002)
     args.output.mkdir(parents=True, exist_ok=False)
     torch.cuda.reset_peak_memory_stats()
@@ -200,10 +235,10 @@ def main():
                 first = torch.zeros(1, len(scales[0]), 32, 32, 32, device=device)
                 traced = torch.jit.trace(model, first)
                 traced.save(str(args.output / "model.pt"))
-    info = dict(mode=args.mode, width=args.width, additive=args.additive, core=args.core, halo=train.halo,
+    info = dict(mode=args.mode, width=args.width, additive=args.additive, shared=args.shared, core=args.core, halo=train.halo,
                 training_draws=[r["draw_id"] for r in train_rows], validation_draws=[r["draw_id"] for r in valid_rows],
                 validation_crop_source="Fixed seed 2", cutoffs="Architecture selection remains a validation pilot",
-                train_s=time.monotonic() - start, peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                extra_pairs=len(train.extra), train_s=time.monotonic() - start, peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                 peak_reserved_bytes=torch.cuda.max_memory_reserved(), curve=curves)
     (args.output / "train.json").write_text(json.dumps(info, indent=2, allow_nan=False) + "\n")
 

@@ -123,8 +123,10 @@ def main():
     wanted = set(training["training_draws"])
     sampled = [row for row in records(args.corpus, "train") if row["draw_id"] in wanted]
     validation = {}
+    roster = set(training["validation_draws"])
     for row in records(args.corpus, "validation"):
-        validation.setdefault(row["parent"], row)
+        if row["draw_id"] in roster:
+            validation.setdefault(row["parent"], row)
     device = torch.device("cuda")
     dtype = torch.float16 if args.dtype == "fp16" else torch.float32
     model = torch.jit.load(str(args.training / "model.pt"), map_location=device).to(dtype=dtype).eval()
