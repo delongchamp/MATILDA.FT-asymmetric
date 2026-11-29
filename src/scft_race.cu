@@ -42,6 +42,10 @@
 #ifdef SCFT_HSML_CORPUS
 #include <functional>
 #endif
+#ifdef SCFT_HSML_INFERENCE
+#include <dlfcn.h>
+#include "scft_hsml_plugin.h"
+#endif
 
 void die(const char*);
 
@@ -370,6 +374,9 @@ void exportFullForces(FTS_Box& box, const BinaryModel& model, const Path& dir) {
 
 #ifdef SCFT_HSML_CORPUS
 #include "scft_hsml_corpus.cuh"
+#endif
+#ifdef SCFT_HSML_INFERENCE
+#include "scft_hsml_inference.cuh"
 #endif
 
 void writeTier2Clock(const Path& out) {
@@ -764,6 +771,13 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         }
         scftRaceStage("checkpoint_restored", updates, box.densityEvaluations);
     }
+#ifdef SCFT_HSML_INFERENCE
+    HsmlInference learned(box, model, out, mixer && !stopAtNative && !prepare &&
+                          !restorePath && !checkpointPath && !forcedReset &&
+                          mixer->method == ResearchMethod::Direct &&
+                          fieldCoordinates() == FieldCoordinates::Full && nsteps >= 8);
+    const int hsmlAnchorStep = box.totSteps;
+#endif
 #ifdef SCFT_HSML_CORPUS
     HsmlCorpus corpus(out, box, model);
     if (!restorePath) corpus.capture("seed", 0);
@@ -894,8 +908,28 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (timed) stepTiming.begin(step + 1);
         ScftProfileRange updateRange("accepted update");
         MixStepOutcome mix;
+#ifdef SCFT_HSML_INFERENCE
+        const bool learnedBlock = learned.earlyUpdates != 0;
+        if (learnedBlock && step == 0) scftRaceStage("hsml_begin", step, box.densityEvaluations);
+        learned.begin(step + 1);
+#endif
         if (mixer) mix = mixer->advance(step, intervention.get());
         else box.doTimeStep(step);
+#ifdef SCFT_HSML_INFERENCE
+        if (learnedBlock) {
+            const bool restored = learned.finish(step + 1);
+            if (!learned.earlyUpdates) {
+                mixer->resetFromCurrentState();
+                scftRaceStage("hsml_native_epoch", restored ? 0 : step + 1, box.densityEvaluations);
+            }
+            if (restored) {
+                updates = 0;
+                box.totSteps = hsmlAnchorStep;
+                step = -1;
+                continue;
+            }
+        }
+#endif
         ++updates;
         const bool native = step >= 50 && !nativeStop && box.converged(step);
         if (native) nativeStop = updates;
@@ -949,6 +983,9 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                 if (sums.invalid || sums.weight <= 0) throw std::runtime_error("Invalid FP64 polish state");
                 closure = std::sqrt(sums.pressure / box.M);
             }
+#ifdef SCFT_HSML_INFERENCE
+            if (updates == 20 || startPolish) learned.shadow(updates);
+#endif
             exchange = std::sqrt(sums.exchange / sums.weight) / std::max(1.0, std::abs(model.chi));
             drift = std::sqrt(std::max(sums.driftA, sums.driftB) / sums.weight);
             const double available = 1.0 - sums.mask / box.M;
@@ -979,6 +1016,9 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                         stableEvent("native_pair", 0);
                         tailTrace = openOutput(out / "diagnostic-observer.csv");
                         tailTrace << observerHeader;
+#ifdef SCFT_HSML_INFERENCE
+                        learned.shadow(updates);
+#endif
 #ifdef SCFT_HSML_CORPUS
                         corpus.capture("native-pair", updates);
 #endif
@@ -997,12 +1037,18 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                             exportResult(pending);
                             std::filesystem::rename(pending, target);
                             stableEvent("candidate_exported", stability.candidate);
+#ifdef SCFT_HSML_INFERENCE
+                            learned.shadow(updates);
+#endif
 #ifdef SCFT_HSML_CORPUS
                             corpus.capture("candidate", updates, true);
 #endif
                         }
 #ifdef SCFT_HSML_CORPUS
                         if (stability.verified) corpus.capture("hold", updates, true);
+#endif
+#ifdef SCFT_HSML_INFERENCE
+                        if (stability.verified) learned.shadow(updates);
 #endif
                     }
                 }

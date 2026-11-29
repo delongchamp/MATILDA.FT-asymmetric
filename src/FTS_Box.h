@@ -36,6 +36,10 @@ class FTS_Box : public Box {
         int PCflag;         // Flag for using predictor-corrector methods
         size_t densityEvaluations = 0;
         bool fullPrecisionBonds = false;
+#ifdef SCFT_HSML_INFERENCE
+        void* learnedDensity = nullptr;
+        bool (*tryLearnedDensity)(void*) = nullptr;
+#endif
         
 
         // Data for tolerance checks

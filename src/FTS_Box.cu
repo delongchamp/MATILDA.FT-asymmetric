@@ -76,6 +76,11 @@ void FTS_Box::calculateDensities(const FTS_Molec* skip) {
     };
     const bool batch = enabled("SCFT_MATILDA_BOND_BATCH");
     const bool streams = enabled("SCFT_MATILDA_BOND_STREAMS");
+#ifdef SCFT_HSML_INFERENCE
+    // A native rebuild has already initialized the static particle before the
+    // research proposal block. Keep all other dispatch on the native path.
+    if (learnedDensity && skip && tryLearnedDensity(learnedDensity)) return;
+#endif
     for (size_t i = 0; i < Molecs.size(); ++i) {
         if (Molecs[i] == skip) continue;
         const auto start = time(0);
