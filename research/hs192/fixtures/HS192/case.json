@@ -1,0 +1,108 @@
+{
+  "case": "HS192",
+  "geometry": "centered cluster",
+  "shape_zyx": [
+    192,
+    192,
+    192
+  ],
+  "native_subdomain_zyx": [
+    192,
+    192,
+    192
+  ],
+  "box_lengths_nm": [
+    76.8,
+    76.8,
+    76.8
+  ],
+  "pitch_nm": 0.39999999999999997,
+  "Rg_ref_nm": 7.8,
+  "xi_nm": 1.1544,
+  "n_particles": 4,
+  "mean_diameter_nm": 36.3501517235,
+  "reference_sites": 40,
+  "sites_PS": 40,
+  "sites_PMMA": 40,
+  "C": 1.5,
+  "chiN": 3.9,
+  "chi_PS_NP": 0.25,
+  "chi_PMMA_NP": 0.0,
+  "ensemble": "canonical",
+  "coordinate_origin": "node i*h, C-order ZYX, particle table XYZ",
+  "geometric_silica_fraction": 0.22310117381843597,
+  "diffuse_silica_fraction": 0.2244450060953865,
+  "raw_m_max": 1.0,
+  "face_plane_max_m": 2.7465320080898834e-08,
+  "accessible_volume_nm3": 351314.65503836033,
+  "nominal_accessible_volume_nm3": 351314.6486206423,
+  "native_diffuse_silica_fraction": 0.22444499192776418,
+  "pmma_volume_nm3": 26660.287999999993,
+  "dose_nm": 1.5,
+  "polymer_fraction_of_accessible_volume": {
+    "PS": 0.9241127928549154,
+    "PMMA": 0.07588720714508461
+  },
+  "linear_molecules": [
+    {
+      "name": "PS",
+      "fraction": 0.9241127928549154,
+      "blocks": [
+        [
+          "A",
+          40
+        ]
+      ]
+    },
+    {
+      "name": "PMMA",
+      "fraction": 0.07588720714508461,
+      "blocks": [
+        [
+          "B",
+          40
+        ]
+      ]
+    }
+  ],
+  "expected_full_box_means": {
+    "PS": 0.7167003045222503,
+    "PMMA": 0.058854703549985524
+  },
+  "shell_table": {
+    "0.75": {
+      "volume_nm3": 12947.583999999997,
+      "fraction_of_accessible": 0.036854665224786136
+    },
+    "1.5": {
+      "volume_nm3": 26660.287999999993,
+      "fraction_of_accessible": 0.07588720714508461
+    },
+    "2.5": {
+      "volume_nm3": 45858.55999999999,
+      "fraction_of_accessible": 0.1305341503473365
+    }
+  },
+  "seed_kind": "interface",
+  "face_clearance_nm": {
+    "x-": 4.860838945799998,
+    "y-": 4.846158631100003,
+    "z-": 4.836144807100002,
+    "x+": 4.860838945699996,
+    "y+": 4.846158631099996,
+    "z+": 4.836144807099998
+  },
+  "pair_gaps_nm": [
+    4.670750405113047,
+    1.9949409841047334,
+    4.744321768377603,
+    2.7945472718260795,
+    0.7544743205657909,
+    0.2903002748543706
+  ],
+  "nearest_replica_gap_nm": 14.544129354889723,
+  "seed_width_nm": 1.1544,
+  "seed_amplitude": 1.0,
+  "noise_rms": 0.0,
+  "noise_seed": 524302831
+}

@@ -1,0 +1,21 @@
+box fts scft
+Dim 3
+grid 192 192 192
+boxLengths 9.84615384615385 9.84615384615385 9.84615384615385
+species A
+species B
+species NP
+Nr 40
+C 1.5
+molecule HParticle nmolecs 4 NP file particles.matilda
+molecule linear phi 0.931030578328107 1 40 A
+molecule linear phi 0.0689694216718928 1 40 B
+potential incompress 0.025 updateScheme EMPC initialize value 0.0 0.0
+potential particle A NP 0.25
+potential Flory A B 3.9 0.025 0.01 updateScheme EMPC initialize value 0.0 0.0
+tolerance Heff 1e-9
+logFreq 25
+chemFieldFreq 0
+densityFieldFreq 0
+endBox
+run vt 45001

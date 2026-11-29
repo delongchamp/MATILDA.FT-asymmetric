@@ -1,0 +1,18 @@
+{
+  "qualification": {
+    "relative_limit": 0.05,
+    "concentration_floor": 0.1,
+    "closure_rms": 0.002,
+    "exchange_rms": 0.002,
+    "field_drift_rms": 0.001,
+    "check_every_outer_updates": 10,
+    "consecutive_checks": 2
+  },
+  "profile_edges_nm": [
+    0,
+    0.8,
+    1.6,
+    3.2,
+    6.4
+  ]
+}
