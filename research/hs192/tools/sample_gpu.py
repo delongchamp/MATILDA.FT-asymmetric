@@ -16,13 +16,13 @@ def sample(args):
     nv.nvmlInit()
     try:
         device = nv.nvmlDeviceGetHandleByUUID(args.gpu)
-        if nv.nvmlDeviceGetComputeRunningProcesses(device):
-            raise RuntimeError(f"Assigned GPU {args.gpu} already has a compute process")
+        if nv.nvmlDeviceGetComputeRunningProcesses(device) or nv.nvmlDeviceGetGraphicsRunningProcesses(device):
+            raise RuntimeError(f"Assigned GPU {args.gpu} is occupied")
         start = monotonic()
         baseline = nv.nvmlDeviceGetMemoryInfo(device).used
         peak, board_peak, valid = 0, baseline, 0
         foreign = set()
-        separate_namespace = os.uname().nodename.split(".")[0] == "glados"
+        separate_namespace = os.uname().nodename.split(".")[0] == "glados" and not os.getenv("MATILDA_DIRECT_DEVICE_HOST")
         with (args.out / "vram-samples.csv").open("x", newline="", buffering=1) as f:
             writer = csv.writer(f)
             writer.writerow(("elapsed_s", "resident_bytes", "device_used_bytes", "elapsed_from_monotonic_s", "rss_bytes"))
@@ -32,9 +32,11 @@ def sample(args):
                 while True:
                     now = monotonic()
                     procs = nv.nvmlDeviceGetComputeRunningProcesses(device)
+                    graphics = nv.nvmlDeviceGetGraphicsRunningProcesses(device)
                     if native_pid is None and len(procs) == 1:
                         native_pid = procs[0].pid
                     foreign.update(p.pid for p in procs if p.pid != native_pid)
+                    foreign.update(p.pid for p in graphics if p.pid != native_pid)
                     if foreign and child.poll() is None:
                         child.terminate()
                     used = next((p.usedGpuMemory for p in procs if p.pid == native_pid), None)

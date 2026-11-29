@@ -58,13 +58,13 @@ def registration(path):
     return case, deck
 
 
-def checked_gpu(uuid):
+def checked_gpu(uuid, expected_model="Quadro RTX 8000"):
     args = ["nvidia-smi", "-i", uuid]
     identity = subprocess.check_output(args + ["--query-gpu=uuid,name,driver_version,memory.total,clocks.current.sm,clocks.current.memory,pstate",
                                                "--format=csv"], text=True)
     observed, name, *_ = identity.splitlines()[1].split(", ")
-    if (uuid, "Quadro RTX 8000") != (observed, name):
-        raise ValueError(f"Expected the assigned Quadro RTX 8000, found {identity}")
+    if (uuid, expected_model) != (observed, name):
+        raise ValueError(f"Expected {uuid} to be {expected_model}, found {identity}")
     procs = subprocess.check_output(args + ["--query-compute-apps=pid", "--format=csv,noheader"], text=True)
     if procs.strip():
         raise RuntimeError(f"GPU {uuid} is busy")
@@ -73,7 +73,7 @@ def checked_gpu(uuid):
 
 def launch(args, cold_start):
     case, deck = registration(args.case_dir)
-    hardware = checked_gpu(args.gpu)
+    hardware = checked_gpu(args.gpu, args.gpu_model)
     devices = args.gpu
     root = args.output.resolve()
     binary = args.binary.resolve(strict=True)
@@ -214,6 +214,7 @@ if __name__ == "__main__":
     parser.add_argument("case_dir", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--gpu", required=True)
+    parser.add_argument("--gpu-model", choices=("Quadro RTX 8000", "NVIDIA RTX A6000"), default="Quadro RTX 8000")
     parser.add_argument("--source",type=Path,required=True,help="Git source checkout used to build this binary")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--recipe", choices=RECIPES, default="F1")

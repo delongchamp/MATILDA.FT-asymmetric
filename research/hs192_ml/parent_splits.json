@@ -1,0 +1,6 @@
+{
+  "prior_exclusions": [35419, 47843],
+  "train": {"parent_seeds": [60107, 60127, 60133, 60139], "first_draw": 19210000, "survey_count": 640, "verified_target": 64},
+  "validation": {"parent_seeds": [60209, 60217, 60223], "first_draw": 19220000, "survey_count": 160, "verified_target": 16},
+  "test": {"parent_seeds": [60317, 60331, 60337], "first_draw": 19230000, "survey_count": 200, "verified_target": 20}
+}

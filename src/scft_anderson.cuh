@@ -307,6 +307,9 @@ struct MixStepOutcome {
 };
 
 struct AndersonMixer {
+#ifdef SCFT_HSML_CORPUS
+    std::function<void(int)> hsmlRejected;
+#endif
     FTS_Box& box;
     PotentialIncompress& pressure;
     PotentialFlory& flory;
@@ -961,6 +964,9 @@ struct AndersonMixer {
             ++corrections;
             cachedWindow.history = 0;
         } else if (rejected) {
+#ifdef SCFT_HSML_CORPUS
+            if (hsmlRejected && std::isfinite(nextNorm)) hsmlRejected(step + 1);
+#endif
             ++rejections;
             retained = 1;
             cachedWindow.history = 0;

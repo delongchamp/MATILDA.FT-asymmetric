@@ -39,6 +39,10 @@
 #include <type_traits>
 #include <unistd.h>
 
+#ifdef SCFT_HSML_CORPUS
+#include <functional>
+#endif
+
 void die(const char*);
 
 namespace {
@@ -363,6 +367,10 @@ void exportFullForces(FTS_Box& box, const BinaryModel& model, const Path& dir) {
              << ",\"density_evals\":" << box.densityEvaluations << ",\"seconds\":" << secondsSince(processStart)
              << ",\"fp64\":" << (observedBondsInDouble(box) ? "true" : "false") << "}\n";
 }
+
+#ifdef SCFT_HSML_CORPUS
+#include "scft_hsml_corpus.cuh"
+#endif
 
 void writeTier2Clock(const Path& out) {
     if (!std::getenv("SCFT_MATILDA_OUTER_CLOCK")) return;
@@ -756,6 +764,13 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         }
         scftRaceStage("checkpoint_restored", updates, box.densityEvaluations);
     }
+#ifdef SCFT_HSML_CORPUS
+    HsmlCorpus corpus(out, box, model);
+    if (!restorePath) corpus.capture("seed", 0);
+    if (corpus.enabled && mixer && std::getenv("SCFT_MATILDA_HSML_CAPTURE_REJECTED")) {
+        mixer->hsmlRejected = [&](int step) { corpus.capture("rejected", step, true, true); };
+    }
+#endif
     const auto publishCheckpoint = [&](const Path& path) {
         const auto temporary = path.string() + ".partial";
         CheckpointIO io(temporary, true);
@@ -917,6 +932,9 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                          << ",\"drift_rms\":"
                          << std::sqrt(std::max(sums.driftA, sums.driftB) / sums.weight) << "}\n";
                 }
+#ifdef SCFT_HSML_CORPUS
+                corpus.capture("transition-before", updates);
+#endif
                 scftRaceStage("fp64_begin", updates, box.densityEvaluations);
                 box.fullPrecisionBonds = true;
                 polishUpdate = updates;
@@ -924,6 +942,9 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                 box.rebuildRaceDensities(false);
                 scftRaceStage("fp64_density_done", updates, box.densityEvaluations);
                 if (mixer) mixer->resetFromCurrentState();
+#ifdef SCFT_HSML_CORPUS
+                corpus.capture("transition-after", updates);
+#endif
                 sums = thrust::transform_reduce(thrust::device, first, first + box.M, perNode, Sums{}, AddSums{});
                 if (sums.invalid || sums.weight <= 0) throw std::runtime_error("Invalid FP64 polish state");
                 closure = std::sqrt(sums.pressure / box.M);
@@ -958,7 +979,14 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                         stableEvent("native_pair", 0);
                         tailTrace = openOutput(out / "diagnostic-observer.csv");
                         tailTrace << observerHeader;
+#ifdef SCFT_HSML_CORPUS
+                        corpus.capture("native-pair", updates);
+#endif
                     }
+#ifdef SCFT_HSML_CORPUS
+                    if (fp64 && pass && converged && lags.d50 <= .001 && lags.d100 <= .01 && lags.d200 <= .02)
+                        corpus.capture("first-eligible", updates);
+#endif
                     const int previous = stability.candidate;
                     if (const char* event = stability.record(updates, fp64 && pass, fp64 && converged, lags)) {
                         stableEvent(event, previous ? previous : stability.candidate);
@@ -969,7 +997,13 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
                             exportResult(pending);
                             std::filesystem::rename(pending, target);
                             stableEvent("candidate_exported", stability.candidate);
+#ifdef SCFT_HSML_CORPUS
+                            corpus.capture("candidate", updates, true);
+#endif
                         }
+#ifdef SCFT_HSML_CORPUS
+                        if (stability.verified) corpus.capture("hold", updates, true);
+#endif
                     }
                 }
             }
@@ -1021,6 +1055,9 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         if (validationSnapshots && (updates == 20 || updates == 50 || updates == 100))
             writeDensitySnapshot(out / "validation" / std::to_string(updates), box, model,
                                  updates, closure, exchange, drift, mixer.get());
+#ifdef SCFT_HSML_CORPUS
+        if (updates == 20) corpus.capture("early", updates);
+#endif
         if (updates == checkpointAt) {
             publishCheckpoint(checkpointPath);
             if (pause) break;
