@@ -644,6 +644,14 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     const int tailUpdates = observeInteger("SCFT_MATILDA_ENDPOINT_TAIL");
     const bool stableStop = std::getenv("SCFT_MATILDA_STABLE_ENDPOINT") != nullptr;
     const bool saveHoldFields = std::getenv("SCFT_MATILDA_SAVE_HOLD_FIELDS") != nullptr;
+#ifdef SCFT_HSML_INFERENCE
+    const bool hsmlFixed = std::getenv("SCFT_MATILDA_HSML_FIXED_WORK") != nullptr;
+    if (hsmlFixed && (stableStop || !mixer || tailUpdates || stopAtClosure || nsteps > 210 ||
+                     !observedBondsInDouble(box)))
+        throw std::runtime_error("Exploratory fixed work requires FP64, at most 210 updates and no stability stop");
+#else
+    constexpr bool hsmlFixed = false;
+#endif
     if (stableStop && (!mixer || stopAtNative || stopAtClosure || prepare || tailUpdates)) {
         throw std::runtime_error("Stable stopping requires an ordinary observed solve without a native endpoint tail");
     }
@@ -775,7 +783,8 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
     HsmlInference learned(box, model, out, mixer && !stopAtNative && !prepare &&
                           !restorePath && !checkpointPath && !forcedReset &&
                           mixer->method == ResearchMethod::Direct &&
-                          fieldCoordinates() == FieldCoordinates::Full && nsteps >= 8);
+                          fieldCoordinates() == FieldCoordinates::Full && nsteps >= 8,
+                          hsmlFixed && !polish);
     const int hsmlAnchorStep = box.totSteps;
 #endif
 #ifdef SCFT_HSML_CORPUS
@@ -909,29 +918,33 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         ScftProfileRange updateRange("accepted update");
         MixStepOutcome mix;
 #ifdef SCFT_HSML_INFERENCE
-        const bool learnedBlock = learned.earlyUpdates != 0;
-        if (learnedBlock && step == 0) scftRaceStage("hsml_begin", step, box.densityEvaluations);
-        learned.begin(step + 1);
+        const bool learnedBlock = learned.begin(step + 1);
+        if (learnedBlock && step % checkEvery == 0)
+            scftRaceStage("hsml_begin", step, box.densityEvaluations);
 #endif
         if (mixer) mix = mixer->advance(step, intervention.get());
         else box.doTimeStep(step);
 #ifdef SCFT_HSML_INFERENCE
         if (learnedBlock) {
-            const bool restored = learned.finish(step + 1);
-            if (!learned.earlyUpdates) {
+            int restartAt = -1;
+            if (learned.finish(step + 1, restartAt)) {
                 mixer->resetFromCurrentState();
-                scftRaceStage("hsml_native_epoch", restored ? 0 : step + 1, box.densityEvaluations);
+                scftRaceStage("hsml_native_epoch", restartAt >= 0 ? restartAt : step + 1, box.densityEvaluations);
             }
-            if (restored) {
-                updates = 0;
-                box.totSteps = hsmlAnchorStep;
-                step = -1;
+            if (restartAt >= 0) {
+                updates = restartAt;
+                box.totSteps = hsmlAnchorStep + restartAt;
+                step = restartAt - 1;
                 continue;
             }
         }
 #endif
         ++updates;
+#ifdef SCFT_HSML_INFERENCE
+        const bool native = !learned.inBlock() && step >= 50 && !nativeStop && box.converged(step);
+#else
         const bool native = step >= 50 && !nativeStop && box.converged(step);
+#endif
         if (native) nativeStop = updates;
         if (updates % checkEvery == 0) {
             ScftProfileRange checkRange("physical observer");
@@ -985,6 +998,8 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             }
 #ifdef SCFT_HSML_INFERENCE
             if (updates == 20 || startPolish) learned.shadow(updates);
+            if (hsmlFixed && (updates == 10 || updates == 50 || updates == 100 || updates == 200))
+                exportFullForces(box, model, out / "exploratory-fp64-rebuilds" / ("u" + std::to_string(updates)));
 #endif
             exchange = std::sqrt(sums.exchange / sums.weight) / std::max(1.0, std::abs(model.chi));
             drift = std::sqrt(std::max(sums.driftA, sums.driftB) / sums.weight);
@@ -1085,7 +1100,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
             if (pause) break;
         }
         if (closureTargetMet) break;
-        if (!stableStop && !firstPass && ((stopAtNative && native) || (!stopAtNative && converged))) {
+        if (!hsmlFixed && !stableStop && !firstPass && ((stopAtNative && native) || (!stopAtNative && converged))) {
             if (!tailUpdates) break;
             firstPass = updates;
             exportResult(out);
@@ -1117,7 +1132,7 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
         ++box.totSteps;
     }
     stepTiming.exportTo(out / "update-events.csv");
-    if (stableStop || !firstPass || (restoredAt && restoredAt >= firstPass)) {
+    if (hsmlFixed || stableStop || !firstPass || (restoredAt && restoredAt >= firstPass)) {
         exportResult(out, !stability.verified || saveHoldFields);
     }
     if (!stableStop && firstPass) {

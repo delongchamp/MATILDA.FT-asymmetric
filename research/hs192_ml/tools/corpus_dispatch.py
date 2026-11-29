@@ -84,9 +84,9 @@ def pidfd(pid):
     raise OSError(failure, os.strerror(failure))
 
 
-def idle(device, queue):
+def idle(device, queue=None):
     while users := running_on(device):
-        if not any((queue / "queued").glob("*.json")):
+        if queue is not None and not any((queue / "queued").glob("*.json")):
             return False
         with ExitStack() as stack:
             poller = select.poll()

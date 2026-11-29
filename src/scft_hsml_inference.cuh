@@ -34,8 +34,13 @@ class HsmlInference {
     DeviceField predictionA, predictionB;
     double tolerance = 0.0;
     int update = 0;
-    int evaluations = 0;
     int lastShadow = -1;
+    int blockStart = 0;
+    int blockEnd = 0;
+    int lastAttempted = 0;
+    int earlyUpdates = 0;
+    int lateCadence = 0;
+    int learnedPerBlock = 0;
     bool shadowMode = false;
     bool fault = false;
     bool inject = false;
@@ -97,8 +102,8 @@ class HsmlInference {
             trace << update << ',' << box.densityEvaluations << ",inference-failed,,,,,,\n" << std::flush;
             return false;
         }
-        ++evaluations;
         if (replace) {
+            ++learnedPerBlock;
             a.d_density = predictionA;
             b.d_density = predictionB;
             aChain->d_density = predictionA;
@@ -127,10 +132,15 @@ class HsmlInference {
               << ",,,,," << error.pressure << ',' << error.exchange << '\n' << std::flush;
     }
 
+    void captureAnchor() {
+        const auto fields = nativeAuxiliaryFields(box);
+        for (size_t i = 0; i < fields.size(); ++i) anchor[i] = *fields[i];
+        learnedPerBlock = 0;
+    }
+
 public:
-    int earlyUpdates = 0;
     HsmlInference(FTS_Box& state, const BinaryModel& modelPhysics, const Path& output,
-                  bool allowed)
+                  bool allowed, bool exploratoryLate)
         : box(state), physics(modelPhysics) {
         const char* weights = std::getenv("SCFT_MATILDA_HSML_WEIGHTS");
         if (!weights) return;
@@ -140,12 +150,15 @@ public:
         try {
             if (!allowed || !topology()) throw std::runtime_error("Unsupported research topology or solver mode");
             earlyUpdates = observeInteger("SCFT_MATILDA_HSML_EARLY_UPDATES");
+            lateCadence = observeInteger("SCFT_MATILDA_HSML_LATE_CADENCE");
             shadowMode = std::getenv("SCFT_MATILDA_HSML_SHADOW") != nullptr;
             inject = std::getenv("SCFT_MATILDA_HSML_INJECT_FAILURE") != nullptr;
+            if (lateCadence && (!exploratoryLate || earlyUpdates || (lateCadence != 2 && lateCadence != 8)))
+                throw std::runtime_error("Late cadence requires bounded exploratory FP64 work without native stability events");
             if (earlyUpdates != 1 && earlyUpdates != 2 && earlyUpdates != 4 && earlyUpdates != 8 &&
-                !(earlyUpdates == 0 && shadowMode))
+                !(earlyUpdates == 0 && (shadowMode || lateCadence)))
                 throw std::runtime_error("Supply a bounded learned block of 1, 2, 4 or 8 updates, or shadow mode");
-            if (earlyUpdates) {
+            if (earlyUpdates || lateCadence) {
                 const char* maximum = std::getenv("SCFT_MATILDA_HSML_MAX_FORCE_ERROR");
                 char* end = nullptr;
                 if (maximum) tolerance = std::strtod(maximum, &end);
@@ -164,9 +177,7 @@ public:
             if (!model) throw std::runtime_error(error.data());
             predictionA.resize(box.M);
             predictionB.resize(box.M);
-            if (earlyUpdates) {
-                const auto fields = nativeAuxiliaryFields(box);
-                for (size_t i = 0; i < fields.size(); ++i) anchor[i] = *fields[i];
+            if (earlyUpdates || lateCadence) {
                 box.tryLearnedDensity = [](void* opaque) { return static_cast<HsmlInference*>(opaque)->evaluate(true); };
             }
         } catch (const std::exception& error) {
@@ -174,21 +185,32 @@ public:
             trace << "0," << box.densityEvaluations << ",setup-fallback,,,,,,,\n" << std::flush;
             release();
             earlyUpdates = 0;
+            lateCadence = 0;
         }
     }
 
     ~HsmlInference() { release(); }
 
-    void begin(int step) {
-        if (!earlyUpdates) return;
+    bool begin(int step) {
+        if (!blockStart && !fault && (earlyUpdates ||
+            (lateCadence && step > lastAttempted && (step - 1) % checkEvery == 0))) {
+            blockStart = step;
+            lastAttempted = step;
+            blockEnd = step + (lateCadence ? lateCadence : earlyUpdates) - 1;
+            captureAnchor();
+        }
+        if (!blockStart) return false;
         update = step;
         box.learnedDensity = fault ? nullptr : this;
+        return true;
     }
 
-    bool finish(int step) {
-        if (!earlyUpdates || (step < earlyUpdates && !fault)) return false;
+    bool inBlock() const { return blockStart != 0; }
+
+    bool finish(int step, int& restartAt) {
+        if (!blockStart || (step < blockEnd && !fault)) return false;
         box.learnedDensity = nullptr;
-        bool restore = fault || evaluations == 0;
+        bool restore = fault || learnedPerBlock == 0;
         if (!restore) {
             box.rebuildRaceDensities(false);
             const auto error = compare();
@@ -200,10 +222,12 @@ public:
             for (size_t i = 0; i < fields.size(); ++i) *fields[i] = anchor[i];
             box.rebuildRaceDensities(true);
             trace << update << ',' << box.densityEvaluations << ",anchor-restored,,,,,,,\n" << std::flush;
+            restartAt = blockStart - 1;
         }
-        if (!shadowMode || fault) release();
+        if ((!shadowMode && !lateCadence) || fault) release();
+        blockStart = 0;
         earlyUpdates = 0;
-        return restore;
+        return true;
     }
 
     void shadow(int step) {
