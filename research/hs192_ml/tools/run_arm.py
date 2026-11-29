@@ -63,7 +63,13 @@ def launcher(args, output, budget, extra, *, research=False):
                "--source", str(source), "--binary", str(binary), "--gpu", args.gpu,
                "--recipe", "reference" if args.arm == "R" else "HS192",
                "--budget", str(budget), "--export-margin", "16", *extra]
-    subprocess.run(command, check=True, timeout=budget + 10)
+    env = os.environ.copy()
+    if research:
+        candidates = list(args.ml_python.parent.parent.glob("lib/python*/site-packages/torch/lib"))
+        if len(candidates) != 1:
+            raise ValueError("The experiment needs one local PyTorch runtime directory")
+        env["LD_LIBRARY_PATH"] = ":".join(filter(None, (str(candidates[0]), env.get("LD_LIBRARY_PATH"))))
+    subprocess.run(command, check=True, timeout=budget + 10, env=env)
 
 
 def prepare_seed(args, policy):

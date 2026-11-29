@@ -19,7 +19,8 @@ public:
         if (!std::filesystem::create_directory(temporary))
             throw std::runtime_error("Existing incomplete training state " + temporary.string());
         const auto started = Clock::now();
-        if (diagnostics) {
+        const char* detailedPhase = std::getenv("SCFT_MATILDA_HSML_DETAILED_PHASE");
+        if (diagnostics || (detailedPhase && phase == detailedPhase)) {
             exportFullForces(box, model, temporary);
         } else {
             const auto& a = box.Species[model.a];

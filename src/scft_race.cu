@@ -495,6 +495,12 @@ void runFixed(FTS_Box& box, const BinaryModel& model, const Path& out) {
     writeNpy(out / "phi_ps.npy", box, a.d_density, scale);
     writeNpy(out / "phi_pmma.npy", box, b.d_density, scale);
     writePartitions(out / "fixed.json", box);
+#ifdef SCFT_HSML_CORPUS
+    if (std::getenv("SCFT_MATILDA_HSML_FIXED_COMPLEX_DENSITY")) {
+        writeNpy(out / "density_ps.npy", box, a.d_density, 1.0, true);
+        writeNpy(out / "density_pmma.npy", box, b.d_density, 1.0, true);
+    }
+#endif
     if (std::getenv("SCFT_MATILDA_FIXED_CONTOUR_EXPORT")) {
         if (box.M > 32 * 32 * 32) throw std::runtime_error("Use the small contour export on at most 32³ sites");
         static_assert(sizeof(Complex) == 2 * sizeof(double));
@@ -782,6 +788,8 @@ void runObserved(FTS_Box& box, const BinaryModel& model, const Path& out, int ns
 #ifdef SCFT_HSML_INFERENCE
     HsmlInference learned(box, model, out, mixer && !stopAtNative && !prepare &&
                           !restorePath && !checkpointPath && !forcedReset &&
+                          !lagTrace && !phaseTrace && !residualTrace &&
+                          !std::getenv("SCFT_MATILDA_HSML_CAPTURE") &&
                           mixer->method == ResearchMethod::Direct &&
                           fieldCoordinates() == FieldCoordinates::Full && nsteps >= 8,
                           hsmlFixed && !polish);

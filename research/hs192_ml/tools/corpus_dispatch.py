@@ -277,6 +277,7 @@ def main():
     args = parser.parse_args()
     if args.task == "enqueue":
         enqueue(args.root, args.cohort)
+        return 0
     elif args.task == "recover-after-workers-exit":
         recover(args.root)
         return 0

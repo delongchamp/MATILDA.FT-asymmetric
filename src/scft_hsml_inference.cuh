@@ -46,6 +46,7 @@ class HsmlInference {
     bool fault = false;
     bool inject = false;
     bool saveAudits = false;
+    bool logOnAudit = false;
 
     template<class Function>
     Function symbol(const char* name) {
@@ -205,6 +206,7 @@ public:
         }
         if (!blockStart) return false;
         update = step;
+        if ((step - 1) % box.logFreq == 0) logOnAudit = true;
         box.learnedDensity = fault ? nullptr : this;
         return true;
     }
@@ -229,7 +231,10 @@ public:
             box.rebuildRaceDensities(true);
             trace << update << ',' << box.densityEvaluations << ",anchor-restored,,,,,,,\n" << std::flush;
             restartAt = blockStart - 1;
+        } else if (logOnAudit) {
+            box.writeData(step - 1);
         }
+        logOnAudit = false;
         if ((!shadowMode && !lateCadence) || fault) release();
         blockStart = 0;
         earlyUpdates = 0;

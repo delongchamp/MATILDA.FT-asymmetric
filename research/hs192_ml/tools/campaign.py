@@ -68,7 +68,7 @@ class Campaign:
         cmd = [sys.executable, "-u", str(RUN_ARM), str(case), str(output), str(policy),
                "--native-source", str(self.args.packet / "dev/native-control"),
                "--native-binary", str(self.args.packet.parent / "HS192_MATILDA_Tickets/dev/matilda-hs192/matilda.ft"),
-               "--research-source", str(self.args.packet / "dev/late-source"),
+               "--research-source", str(self.args.packet / "dev/live-source"),
                "--ml-python", str(self.ml_python), "--gpu", self.args.gpu, "--arm", arm,
                "--budget", str(budget), *extra]
         with (stage / f"{label}.log").open("w") as log:
@@ -114,6 +114,12 @@ class Campaign:
                 result = self.run(device, case, stage, "reference", "R", policy, 585)
                 reference = stage / "reference" / result.get("active_solve", "solve")
         scored = self.compare(case, stage, rows, reference)
+        if case.is_relative_to(self.corpus):
+            corpus_run = case.parent / "solve"
+            reference_verified = read_json(reference / "run/solver.json").get("stable_verified")
+            if reference_verified and read_json(case.parent / "record.json").get("status") == "native_held":
+                independent = audit(case, corpus_run, reference, SUITE / "compare_fields.py")
+                put_json(case.parent / "independent-audit.json", independent)
         put_json(report, scored)
         return scored
 

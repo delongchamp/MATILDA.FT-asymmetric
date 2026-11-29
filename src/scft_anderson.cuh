@@ -1024,7 +1024,12 @@ struct AndersonMixer {
         if (history && retained == slots) ++evictions;
         retained = corrected ? 1 : std::min(slots, retained + 1);
         head = next;
+#ifdef SCFT_HSML_INFERENCE
+        // The proposal block owes a native partition before calling writeData.
+        if (!box.learnedDensity && step % box.logFreq == 0) box.writeData(step);
+#else
         if (step % box.logFreq == 0) box.writeData(step);
+#endif
         return {fitPhase, eligible, fit, window.history && !rejected && !corrected, rejected,
                 rankReset, scheduledReset};
     }
