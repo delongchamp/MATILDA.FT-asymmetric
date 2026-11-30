@@ -19,3 +19,9 @@ Build the density evaluator with `-DSCFT_HSML_INFERENCE`. At startup, `HSML_PLUG
 - `tools/run_arm.py` measures a cold arm from before seed construction and includes inference and restart costs. `tools/campaign.py` freezes selection on validation parents, checks all four arms against their paired native control and independent FP64 reference, and tests two independent deployments. `tools/late_audit.py` compares the native rebuilds at matched update counts.
 
 The installed packet lives at `/homes/deand/scft_race/HS192_ML_Exploration`. Its `tools` directory contains the launch scripts, and `RUN_STATE.md` and `logs` record the live campaign. Glados uses `/rsoxs/deand/scft_fast/benchmarks/hs192-ml-0bZm1e`. Wheatley uses `/wrk/rsoxs/deand/scft_fast/benchmarks/hs192-ml-0bZm1e` for the same data. The models, raw fields, scratch archives and PyTorch uv environment live on that platter. See the packet's `contracts` directory for qualification thresholds, deadline conventions and the corpus schema.
+
+## Retry campaign
+
+The [HS192 ML retry report](HS192_ML_Retry_Report.md) records the cold +200 timings, endpoint audits and decision gates. Build the optional scalar guard with `-DSCFT_HSML_RETRY`. Use `run_case.py --mode force-probe --precision 0 --set FORCE_SCALARS 1` to request its compact FP64 force summary.
+
+The site scripts in `site/retry` were installed in `/homes/deand/scft_race/HS192_ML_Retry_Tickets/tools`. They expect the retry packet directory layout, including both `data-root.txt` files, the pinned scalar and native worktrees and binaries, the prior Torch uv environment, and the shared GPU reservation and PID wait helpers. The packet's `RUN_STATE.md` lists each stage and its prerequisite. Its `logs` directory contains the actual exit markers and launch output.
