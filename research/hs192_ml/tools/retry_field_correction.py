@@ -168,7 +168,7 @@ def low_k(case, run):
     sites = cfg['reference_sites']
     affinity = (cfg['chi_PS_NP'] - cfg['chi_PMMA_NP']) * sites
     pressure = ps + pmma + particle - 1
-    exchange = sites * (wa - wb) - cfg['chiN'] * (pmma - ps) - affinity * particle
+    exchange = sites * (wa.real - wb.real) - cfg['chiN'] * (pmma - ps) - affinity * particle
     energies = {}
     k2 = squared_wavevectors(ps.shape, cfg['pitch_nm'])
     low = k2 <= (2 * np.pi / cfg['Rg_ref_nm'])**2

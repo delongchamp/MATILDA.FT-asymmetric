@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -24,6 +25,7 @@ class SeedExperiments:
         self.policy_path = args.prior / 'research/frozen-policy.json'
         self.policy = read_json(self.policy_path)['seed']
         self.comparator = SUITE / 'compare_fields.py'
+        self.frozen_guard = None
 
     def fixture(self, draw):
         return self.args.prior / 'corpus/cases' / str(draw) / 'fixture'
@@ -31,13 +33,17 @@ class SeedExperiments:
     def reference(self, draw):
         return self.args.prior / 'research/validation' / f'held-{draw}' / 'reference/solve'
 
-    def native(self, fixture, output, budget, *, extra=(), scalar=False):
+    def native(self, fixture, output, budget, *, extra=(), scalar=False, allow_censor=False):
         source, binary = ((self.args.scalar_source, self.args.scalar_binary) if scalar
                           else (self.args.native_source, self.args.native_binary))
         command = [sys.executable, '-u', str(SUITE / 'run_case.py'), str(fixture), str(output),
                    '--source', str(source), '--binary', str(binary), '--gpu', self.args.gpu,
                    '--recipe', 'HS192', '--budget', str(budget), '--export-margin', '12', *extra]
-        subprocess.run(command, check=True)
+        result = subprocess.run(command, check=False)
+        if result.returncode == 75 and allow_censor:
+            return False
+        result.check_returncode()
+        return True
 
     def seed(self, fixture, output, method, gain):
         init = fixture / 'initial_aux'
@@ -57,7 +63,8 @@ class SeedExperiments:
             command = [sys.executable, str(SUITE / 'sample_gpu.py'), '--gpu', self.args.gpu,
                        '--out', str(memory), '--', *command]
         with (output / 'seed.log').open('w') as log:
-            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=75)
+            env = {**os.environ, 'CUDA_VISIBLE_DEVICES': self.args.gpu}
+            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=75, env=env)
         return raw, None
 
     def run(self, draw, target, method, gain, *, steps=None, budget=480):
@@ -74,9 +81,11 @@ class SeedExperiments:
                         '--set', 'FORCE_SCALARS', '1', *options], scalar=True)
             guard = read_json(probe / 'run/force.json')
             if not guard['finite']:
-                seed = fixture / 'initial_aux'
-                options = ['--seed', str(seed)]
                 reason = 'nonfinite native initial force'
+            elif self.frozen_guard and any(guard[key] > limit for key, limit in self.frozen_guard.items()):
+                reason = 'frozen retry seed guard'
+            if reason:
+                options = ['--seed', str(fixture / 'initial_aux')]
         old_guard_passed = (guard is None or guard['finite'] and all(guard[key] <= limit
                               for key, limit in self.policy['guard'].items()))
         offset = time.monotonic() - start
@@ -86,18 +95,32 @@ class SeedExperiments:
         solve = target / 'solve'
         if steps:
             options += ['--steps', str(steps), '--unset', 'STABLE_ENDPOINT']
-        self.native(fixture, solve, remaining, extra=options)
-        solver = read_json(solve / 'run/solver.json')
-        with (solve / 'run/stages.csv').open() as stream:
-            fp64 = next((row for row in csv.DictReader(stream) if row['phase'] == 'fp64_density_done'), None)
-        with (solve / 'run/diagnostic-observer.csv').open() as stream:
-            checks = list(csv.DictReader(stream))
+        finished = self.native(fixture, solve, remaining, extra=options, allow_censor=steps is None)
+        stage_file = solve / 'run/stages.csv'
+        fp64 = None
+        if stage_file.is_file():
+            with stage_file.open() as stream:
+                fp64 = next((row for row in csv.DictReader(stream) if row['phase'] == 'fp64_density_done'), None)
+        peak_file = solve / 'run/vram.json'
+        if finished:
+            solve_record = read_json(solve / 'run/solver.json')
+            clock = clocks(solve, offset)
+        else:
+            solve_record = {'stable_verified': False, 'hard_censored': True}
+            launcher = read_json(solve / 'outer-clock.json')['launcher_elapsed_s']
+            clock = {'pre_solve_s': offset, 'launcher_s': launcher, 'cold_exit_s': offset + launcher}
+        checks = []
+        for name in ('observer.csv', 'diagnostic-observer.csv'):
+            path = solve / 'run' / name
+            if path.is_file():
+                with path.open() as stream:
+                    checks.extend(csv.DictReader(stream))
         summary = {'draw': draw, 'method': method, 'gain': gain, 'gpu': self.args.gpu,
                    'diagnostic_override': reason is None and not old_guard_passed,
                    'fallback': reason, 'seed_generation_s': generation, 'initial_scalar': guard,
-                   'old_guard_passed': old_guard_passed, 'solve': solver, 'clock': clocks(solve, offset),
+                   'old_guard_passed': old_guard_passed, 'solve': solve_record, 'clock': clock,
                    'elapsed_s': time.monotonic() - start, 'first_fp64_density': fp64, 'native_checks': checks,
-                   'peak_vram': read_json(solve / 'run/vram.json')}
+                   'peak_vram': read_json(peak_file) if peak_file.is_file() else None}
         put_json(target / 'comparison.json', summary)
         return summary
 
@@ -125,7 +148,7 @@ def main():
             controls = {name: experiment.run(draw, stage / name, *METHODS[name]) for name in order}
         anchor = stage / 'interface/solve'
         for name, control in controls.items():
-            if control['solve']['stable_verified']:
+            if control['solve']['stable_verified'] and controls['interface']['solve']['stable_verified']:
                 solve = stage / name / 'solve'
                 control['qualification'] = {'independent': audit(fixture, solve, reference, experiment.comparator),
                                             'baseline': audit(fixture, solve, anchor, experiment.comparator)}

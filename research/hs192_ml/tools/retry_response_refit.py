@@ -118,9 +118,13 @@ def force_loss(error, weight, scales):
 
 
 def full_differential(model, first, next_state, mask, totals, dtype=torch.float32):
+    torch.cuda.synchronize()
+    pack_start = time.monotonic()
     dw = differences(next_state['w'], first['w'])
     fields = [part for field in (*dw, *first['w'], *first['phi']) for part in (field.real, field.imag)]
     values = torch.stack([*fields, mask, *[v.expand_as(mask) for v in totals]])[None].to(dtype)
+    torch.cuda.synchronize()
+    pack = time.monotonic() - pack_start
     start = time.monotonic()
     raw = model(values).float()[0]
     corrected = raw - raw.mean(dim=(1, 2, 3), keepdim=True)
@@ -128,7 +132,7 @@ def full_differential(model, first, next_state, mask, totals, dtype=torch.float3
     elapsed = time.monotonic() - start
     corrected = tuple(torch.complex(corrected[index], corrected[index + 1]) for index in (0, 2))
     predicted = tuple(a + delta for a, delta in zip(first['phi'], corrected, strict=True))
-    return predicted, elapsed, [float(value) for value in raw.mean(dim=(1, 2, 3))]
+    return predicted, elapsed, pack, [float(value) for value in raw.mean(dim=(1, 2, 3))]
 
 
 @torch.inference_mode()
@@ -147,11 +151,16 @@ def score(model, corpus, rows, kind, dtype, *, wide=False):
             anchor, state = state, load_state(states, phase)
             if kind == 'absolute':
                 predicted, timing = infer(model, dtype, state, mask, totals)
+                state['prediction'] = predicted
+                if anchor and anchor['meta']['fp64'] == state['meta']['fp64']:
+                    anchored = tuple(old + step for old, step in zip(anchor['phi'],
+                                     differences(predicted, anchor['prediction']), strict=True))
+                    timing['anchored_force_over_C'] = force_errors(anchored, state['phi'], wall)
             else:
                 if anchor is None or anchor['meta']['fp64'] != state['meta']['fp64']:
                     continue
-                predicted, elapsed, removed = full_differential(model, anchor, state, mask, totals, dtype)
-                timing = {'forward_and_normalize_s': elapsed, 'zero_mode_removed': removed,
+                predicted, elapsed, pack, removed = full_differential(model, anchor, state, mask, totals, dtype)
+                timing = {'forward_and_normalize_s': elapsed, 'packing_s': pack, 'zero_mode_removed': removed,
                           'frozen_force_over_C': force_errors(anchor['phi'], state['phi'], wall),
                           'mean_increment_abs': [float(x.mean().abs()) for x in differences(predicted, anchor['phi'])]}
             record = {'draw': row['draw_id'], 'parent': row['parent'], 'phase': phase, 'fp64': state['meta']['fp64'],
