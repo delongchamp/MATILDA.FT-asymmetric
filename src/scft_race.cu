@@ -372,6 +372,67 @@ void exportFullForces(FTS_Box& box, const BinaryModel& model, const Path& dir) {
              << ",\"fp64\":" << (observedBondsInDouble(box) ? "true" : "false") << "}\n";
 }
 
+#ifdef SCFT_HSML_RETRY
+struct ForceNormSquares {
+    double pressure = 0.0;
+    double exchange = 0.0;
+
+    __host__ __device__ ForceNormSquares operator+(const ForceNormSquares& other) const {
+        return {pressure + other.pressure, exchange + other.exchange};
+    }
+};
+
+struct ForceNormAt {
+    const Complex* pressure;
+    const Complex* exchange;
+
+    __host__ __device__ ForceNormSquares operator()(int index) const {
+        return {thrust::norm(pressure[index]), thrust::norm(exchange[index])};
+    }
+};
+
+void exportScalarForces(FTS_Box& box, const Path& dir, double auxiliarySeconds) {
+    if (!observedBondsInDouble(box)) throw std::runtime_error("Scalar force probe requires native FP64 bonds");
+    const auto [pressure, flory] = binaryForces(box);
+    auto check = [](cudaError_t result) {
+        if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
+    };
+    cudaEvent_t begin, end;
+    check(cudaEventCreate(&begin));
+    check(cudaEventCreate(&end));
+    check(cudaEventRecord(begin));
+    pressure->computeForce();
+    flory->computeForce();
+    const auto first = thrust::make_counting_iterator(0);
+    const auto squares = thrust::transform_reduce(thrust::device, first, first + box.M,
+        ForceNormAt{deviceData(pressure->d_dHdw), deviceData(flory->d_dHdwmi)},
+        ForceNormSquares{}, thrust::plus<ForceNormSquares>{});
+    check(cudaEventRecord(end));
+    check(cudaEventSynchronize(end));
+    float milliseconds = 0.0f;
+    check(cudaEventElapsedTime(&milliseconds, begin, end));
+    check(cudaEventDestroy(begin));
+    check(cudaEventDestroy(end));
+
+    const double rmsPressure = std::sqrt(squares.pressure / box.M) / box.C;
+    const double rmsExchange = std::sqrt(squares.exchange / box.M) / box.C;
+    const bool finite = std::isfinite(rmsPressure) && std::isfinite(rmsExchange);
+    std::filesystem::create_directories(dir);
+    auto metadata = openOutput(dir / "force.json");
+    metadata << "{\"fp64\":true,\"C\":" << box.C << ",\"Nr\":" << box.Nr
+             << ",\"density_evals\":" << box.densityEvaluations
+             << ",\"finite\":" << (finite ? "true" : "false") << ",\"pressure\":";
+    if (std::isfinite(rmsPressure)) metadata << rmsPressure;
+    else metadata << "null";
+    metadata << ",\"exchange\":";
+    if (std::isfinite(rmsExchange)) metadata << rmsExchange;
+    else metadata << "null";
+    metadata << ",\"auxiliary_load_and_density_s\":" << auxiliarySeconds
+             << ",\"force_device_span_s\":" << milliseconds * 1e-3
+             << ",\"seconds\":" << secondsSince(processStart) << "}\n";
+}
+#endif
+
 #ifdef SCFT_HSML_CORPUS
 #include "scft_hsml_corpus.cuh"
 #endif
@@ -1181,7 +1242,19 @@ void runScftRace(FTS_Box& box, int nsteps, const char* mode) {
         const BinaryModel model(box);
         if (operation == "fixed") runFixed(box, model, output);
         else if (operation == "force-probe") {
+#ifdef SCFT_HSML_RETRY
+            writeTier2Clock(output);
+            const auto start = Clock::now();
+#endif
             if (const char* input = std::getenv("SCFT_MATILDA_AUX_INPUT")) targetInput(box, input);
+#ifdef SCFT_HSML_RETRY
+            if (std::getenv("SCFT_MATILDA_FORCE_SCALARS")) {
+                if (std::getenv("SCFT_MATILDA_PROBE_PROJECTION"))
+                    throw std::runtime_error("Use the full force export to audit projection fields");
+                exportScalarForces(box, output, secondsSince(start));
+                return;
+            }
+#endif
             exportFullForces(box, model, output);
             if (std::getenv("SCFT_MATILDA_PROBE_PROJECTION")) {
                 projectBinaryState(box, model);
